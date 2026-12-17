@@ -49,6 +49,23 @@ fn check_mul_add_many<F: BinaryField>(acc: &[u8], a: &[u8], scalars: &[u8]) {
     assert_eq!(got, want);
 }
 
+fn check_mul_add_each<F: BinaryField>(
+    accs: &[u8],
+    offset: usize,
+    stride: usize,
+    a: &[u8],
+    scalars: &[u8],
+) {
+    let mut got = accs.to_vec();
+    F::mul_add_each(&mut got[offset..], stride, a, scalars);
+    // Bytes between and after the vectors must not change.
+    let mut want = accs.to_vec();
+    for (i, &scalar) in scalars.iter().enumerate() {
+        F::mul_add(&mut want[offset + i * stride..][..a.len()], a, scalar);
+    }
+    assert_eq!(got, want);
+}
+
 #[test]
 fn gf16_matches_schoolbook() {
     check_exhaustively::<Gf16>(0b1_0011);
@@ -103,5 +120,23 @@ proptest! {
         check_mul_add_many::<Gf256>(&acc, a, &scalars);
         let scalars: Vec<u8> = scalars.iter().map(|x| x & 0xf).collect();
         check_mul_add_many::<Gf16>(&acc, a, &scalars);
+    }
+
+    #[test]
+    fn mul_add_each_is_repeated_mul_add(
+        a in proptest::collection::vec(any::<u8>(), 0..100),
+        scalars in proptest::collection::vec(any::<u8>(), 0..40),
+        seed: [u8; 32],
+        gap in 1usize..20,
+        extra in 0usize..40,
+        offset in 0usize..16,
+    ) {
+        // The last vector may end before its stride does.
+        let stride = a.len() + gap;
+        let len = (scalars.len() * stride).saturating_sub(gap) + extra;
+        let accs: Vec<u8> = (0..offset + len).map(|i| seed[i % 32] ^ (i / 32 * 7) as u8).collect();
+        check_mul_add_each::<Gf256>(&accs, offset, stride, &a, &scalars);
+        let scalars: Vec<u8> = scalars.iter().map(|x| x & 0xf).collect();
+        check_mul_add_each::<Gf16>(&accs, offset, stride, &a, &scalars);
     }
 }

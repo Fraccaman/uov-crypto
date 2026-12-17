@@ -16,6 +16,10 @@ const BLOCK: usize = 16;
 /// tables.
 const GROUP: usize = 4;
 
+/// Scalars that one vector is multiplied by per pass, limited likewise. NEON
+/// has twice the registers of AVX2.
+const EACH_GROUP: usize = if cfg!(target_arch = "aarch64") { 8 } else { 4 };
+
 /// Byte `i` of mask `k` is `0xff` if bit `k` of `i` is set.
 const INDEX_BITS: [[u8; BLOCK]; 4] = {
     let mut masks = [[0; BLOCK]; 4];
@@ -37,6 +41,27 @@ const TAIL_MASK: [u8; 2 * BLOCK] = {
     }
     mask
 };
+
+/// Bytes of `acc` before the first block boundary, or 0 if `acc` is shorter
+/// than a block.
+///
+/// Kernels handle these separately to align the rest, because stores that
+/// straddle cache lines are slow.
+#[inline(always)]
+fn unaligned_head(acc: &[u8]) -> usize {
+    if acc.len() < BLOCK {
+        return 0;
+    }
+    // The offset may be `usize::MAX`, in theory.
+    let head = acc.as_ptr().align_offset(BLOCK);
+    if head < BLOCK { head } else { 0 }
+}
+
+/// Selects the first `n` bytes of a block.
+#[inline(always)]
+fn head_mask<S: Simd>(simd: S, n: usize) -> u8x16<S> {
+    !u8x16::from_slice(simd, &TAIL_MASK[BLOCK - n..][..BLOCK])
+}
 
 /// All 16 XOR combinations of `basis`, ordered by index bits.
 #[inline(always)]
@@ -107,6 +132,168 @@ pub(in crate::field) fn mul_add_many(
     with_constant_time_shuffle!(|simd| run_many(simd, acc, a, scalars, bits))
 }
 
+/// Adds to each vector in `accs`, `stride` bytes apart, the product of `a` with
+/// its scalar. `bits` is as for [`mul_add_many`].
+///
+/// Returns `false` under the same conditions as [`mul_add`].
+#[inline(always)]
+pub(in crate::field) fn mul_add_each(
+    accs: &mut [u8],
+    stride: usize,
+    a: &[u8],
+    scalars: &[u8],
+    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+) -> bool {
+    with_constant_time_shuffle!(|simd| run_each(simd, accs, stride, a, scalars, bits))
+}
+
+#[inline(always)]
+fn run_each<S: Simd>(
+    simd: S,
+    accs: &mut [u8],
+    stride: usize,
+    a: &[u8],
+    scalars: &[u8],
+    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+) {
+    if a.is_empty() {
+        return;
+    }
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            for (accs, scalars) in accs.chunks_mut(BATCH * stride).zip(scalars.chunks(BATCH)) {
+                let mut batch = [0; BATCH];
+                batch[..scalars.len()].copy_from_slice(scalars);
+                let bits = bits(batch);
+
+                let mut accs = accs.chunks_mut(stride);
+                let mut i = 0;
+                while i + EACH_GROUP <= scalars.len() {
+                    kernel_each::<S, EACH_GROUP>(simd, &mut accs, a, &bits, i);
+                    i += EACH_GROUP;
+                }
+                while i < scalars.len() {
+                    kernel_each::<S, 1>(simd, &mut accs, a, &bits, i);
+                    i += 1;
+                }
+            }
+        },
+    );
+}
+
+/// Adds the products of `a` with `G` scalars, which start at index `first` of
+/// `bits`, to the next `G` vectors. The products share the nibbles of `a`.
+#[inline(always)]
+fn kernel_each<'a, S: Simd, const G: usize>(
+    simd: S,
+    accs: &mut impl Iterator<Item = &'a mut [u8]>,
+    a: &[u8],
+    bits: &[[u8; BATCH]; 8],
+    first: usize,
+) {
+    let len = a.len();
+    let mut accs: [&mut [u8]; G] = core::array::from_fn(|_| {
+        let acc = accs.next().expect("there is a vector per scalar");
+        &mut acc[..len]
+    });
+    let tables = tables::<S, G>(simd, bits, first);
+
+    let width = S::u8s::LEN;
+    let mut at = 0;
+    // With a stride that is a multiple of `BLOCK`, all are aligned alike.
+    let head = unaligned_head(accs[0]);
+    if head > 0 {
+        let x = u8x16::from_slice(simd, &a[..BLOCK]) & head_mask(simd, head);
+        let (x_lo, x_hi) = (x & 0x0f, x >> 4);
+        for (acc, (lo, hi)) in accs.iter_mut().zip(tables) {
+            let acc = &mut acc[..BLOCK];
+            let r = u8x16::from_slice(simd, acc);
+            (r ^ lookup(x_lo, x_hi, lo, hi)).store_slice(acc);
+        }
+        at = head;
+    }
+    if width > BLOCK {
+        let wide = widen(simd, tables);
+        while at + width <= len {
+            let x = S::u8s::from_slice(simd, &a[at..][..width]);
+            let (x_lo, x_hi) = (x & 0x0f, x >> 4);
+            for (acc, (lo, hi)) in accs.iter_mut().zip(wide) {
+                let acc = &mut acc[at..][..width];
+                let r = S::u8s::from_slice(simd, acc);
+                (r ^ lookup(x_lo, x_hi, lo, hi)).store_slice(acc);
+            }
+            at += width;
+        }
+    }
+    while at + BLOCK <= len {
+        let x = u8x16::from_slice(simd, &a[at..][..BLOCK]);
+        let (x_lo, x_hi) = (x & 0x0f, x >> 4);
+        for (acc, (lo, hi)) in accs.iter_mut().zip(tables) {
+            let acc = &mut acc[at..][..BLOCK];
+            let r = u8x16::from_slice(simd, acc);
+            (r ^ lookup(x_lo, x_hi, lo, hi)).store_slice(acc);
+        }
+        at += BLOCK;
+    }
+
+    let rest = len - at;
+    if rest == 0 {
+        return;
+    }
+    if len >= BLOCK {
+        // Redo the last block, with the bytes already done zeroed in `a`.
+        let start = len - BLOCK;
+        let mask = u8x16::from_slice(simd, &TAIL_MASK[rest..][..BLOCK]);
+        let x = u8x16::from_slice(simd, &a[start..][..BLOCK]) & mask;
+        let (x_lo, x_hi) = (x & 0x0f, x >> 4);
+        for (acc, (lo, hi)) in accs.iter_mut().zip(tables) {
+            let acc = &mut acc[start..][..BLOCK];
+            let r = u8x16::from_slice(simd, acc);
+            (r ^ lookup(x_lo, x_hi, lo, hi)).store_slice(acc);
+        }
+    } else {
+        let mut x = [0; BLOCK];
+        x[..rest].copy_from_slice(a);
+        for (acc, (lo, hi)) in accs.iter_mut().zip(tables) {
+            let mut r = [0; BLOCK];
+            r[..rest].copy_from_slice(acc);
+            step(simd, &mut r, &x, lo, hi);
+            acc.copy_from_slice(&r[..rest]);
+        }
+    }
+}
+
+/// Nibble products of the `G` scalars from index `first` of `bits`.
+#[inline(always)]
+fn tables<S: Simd, const G: usize>(
+    simd: S,
+    bits: &[[u8; BATCH]; 8],
+    first: usize,
+) -> [(u8x16<S>, u8x16<S>); G] {
+    // Not `array::from_fn`, whose closures are not reliably inlined.
+    let mut tables = [(u8x16::splat(simd, 0), u8x16::splat(simd, 0)); G];
+    for (g, (lo, hi)) in tables.iter_mut().enumerate() {
+        let (low, high) = bits.split_at(4);
+        *lo = span(simd, low.iter().map(|m| m[first + g]));
+        *hi = span(simd, high.iter().map(|m| m[first + g]));
+    }
+    tables
+}
+
+/// Repeats tables in every block of the widest vectors.
+#[inline(always)]
+fn widen<S: Simd, const G: usize>(
+    simd: S,
+    tables: [(u8x16<S>, u8x16<S>); G],
+) -> [(S::u8s, S::u8s); G] {
+    let mut wide = [(S::u8s::splat(simd, 0), S::u8s::splat(simd, 0)); G];
+    for (wide, (lo, hi)) in wide.iter_mut().zip(tables) {
+        *wide = (S::u8s::block_splat(lo), S::u8s::block_splat(hi));
+    }
+    wide
+}
+
 #[inline(always)]
 fn run_many<S: Simd>(
     simd: S,
@@ -168,21 +355,12 @@ fn kernel_many<S: Simd, const G: usize>(
 ) {
     let len = acc.len();
     let a: [&[u8]; G] = core::array::from_fn(|g| &a[g * len..][..len]);
-    // Not `array::from_fn`, whose closures are not reliably inlined.
-    let mut tables = [(u8x16::splat(simd, 0), u8x16::splat(simd, 0)); G];
-    for (g, (lo, hi)) in tables.iter_mut().enumerate() {
-        let (low, high) = bits.split_at(4);
-        *lo = span(simd, low.iter().map(|m| m[first + g]));
-        *hi = span(simd, high.iter().map(|m| m[first + g]));
-    }
+    let tables = tables::<S, G>(simd, bits, first);
 
     let width = S::u8s::LEN;
     let mut at = 0;
     if width > BLOCK {
-        let mut wide = [(S::u8s::splat(simd, 0), S::u8s::splat(simd, 0)); G];
-        for (wide, (lo, hi)) in wide.iter_mut().zip(tables) {
-            *wide = (S::u8s::block_splat(lo), S::u8s::block_splat(hi));
-        }
+        let wide = widen(simd, tables);
         while at + width <= len {
             let acc = &mut acc[at..][..width];
             let mut r = S::u8s::from_slice(simd, acc);
@@ -268,7 +446,18 @@ fn kernel<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], bits: &[u8; 8]) {
 /// below 16, where all platforms agree.
 #[inline(always)]
 fn product<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(x: V, lo: V, hi: V) -> V {
-    lo.swizzle_dyn_within_blocks(x & 0x0f) ^ hi.swizzle_dyn_within_blocks(x >> 4)
+    lookup(x & 0x0f, x >> 4, lo, hi)
+}
+
+/// [`product`] for a vector split into its low and high nibbles.
+#[inline(always)]
+fn lookup<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
+    x_lo: V,
+    x_hi: V,
+    lo: V,
+    hi: V,
+) -> V {
+    lo.swizzle_dyn_within_blocks(x_lo) ^ hi.swizzle_dyn_within_blocks(x_hi)
 }
 
 #[inline(always)]

@@ -1,4 +1,4 @@
-use super::{BinaryField, bit_mask, multiples, multiples_of_each, simd};
+use super::{BinaryField, bit_mask, check_strided, multiples, multiples_of_each, simd};
 
 /// GF(256) = GF(2)\[x\] / (x^8 + x^4 + x^3 + x + 1), the AES field.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +42,19 @@ impl BinaryField for Gf256 {
         if !accelerated {
             for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
                 Self::mul_add_bitsliced(acc, a, scalar);
+            }
+        }
+    }
+
+    #[inline]
+    fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) {
+        check_strided(accs, stride, a, scalars);
+        let accelerated = simd::mul_add_each(accs, stride, a, scalars, |scalars| {
+            multiples_of_each(scalars, Self::double)
+        });
+        if !accelerated {
+            for (acc, &scalar) in accs.chunks_mut(stride).zip(scalars) {
+                Self::mul_add_bitsliced(&mut acc[..a.len()], a, scalar);
             }
         }
     }

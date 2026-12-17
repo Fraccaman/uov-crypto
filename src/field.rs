@@ -55,6 +55,33 @@ pub trait BinaryField: 'static {
             Self::mul_add(acc, a, scalar);
         }
     }
+
+    /// Computes `acc_i += scalars[i] * a` for every scalar, where `acc_i` is
+    /// the packed vector of the length of `a` at byte `i * stride` of `accs`.
+    ///
+    /// Defaults to repeated [`mul_add`](Self::mul_add). Override it if products
+    /// of the same vector can share work.
+    ///
+    /// # Panics
+    ///
+    /// If `accs` is too short, or `stride` is zero or less than the length of
+    /// `a`.
+    #[inline]
+    fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) {
+        check_strided(accs, stride, a, scalars);
+        for (acc, &scalar) in accs.chunks_mut(stride).zip(scalars) {
+            Self::mul_add(&mut acc[..a.len()], a, scalar);
+        }
+    }
+}
+
+/// Checks the arguments of [`BinaryField::mul_add_each`].
+#[inline(always)]
+fn check_strided(accs: &[u8], stride: usize, a: &[u8], scalars: &[u8]) {
+    assert!(stride > 0 && a.len() <= stride);
+    if let Some(last) = scalars.len().checked_sub(1) {
+        assert!(last * stride + a.len() <= accs.len());
+    }
 }
 
 /// `0xff` if the lowest bit of `x` is set, else 0.

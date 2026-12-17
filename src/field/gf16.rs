@@ -1,4 +1,4 @@
-use super::{BinaryField, bit_mask, multiples, multiples_of_each, simd};
+use super::{BinaryField, bit_mask, check_strided, multiples, multiples_of_each, simd};
 
 /// GF(16) = GF(2)\[x\] / (x^4 + x + 1), two elements per byte.
 #[derive(Clone, Copy, Debug)]
@@ -38,20 +38,20 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) {
         assert_eq!(a.len(), acc.len() * scalars.len());
-        let accelerated = simd::mul_add_many(acc, a, scalars, |scalars| {
-            // Shift for the high nibble, which is a separate element.
-            let mut bits: [_; 8] = multiples_of_each(scalars, Self::double);
-            let (low, high) = bits.split_at_mut(4);
-            for (high, low) in high.iter_mut().zip(low) {
-                for (high, &mut low) in high.iter_mut().zip(low) {
-                    *high = low << 4;
-                }
-            }
-            bits
-        });
+        let accelerated = simd::mul_add_many(acc, a, scalars, Self::bit_products);
         if !accelerated {
             for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
                 Self::mul_add_bitsliced(acc, a, scalar);
+            }
+        }
+    }
+
+    #[inline]
+    fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) {
+        check_strided(accs, stride, a, scalars);
+        if !simd::mul_add_each(accs, stride, a, scalars, Self::bit_products) {
+            for (acc, &scalar) in accs.chunks_mut(stride).zip(scalars) {
+                Self::mul_add_bitsliced(&mut acc[..a.len()], a, scalar);
             }
         }
     }
@@ -71,6 +71,20 @@ impl Gf16 {
                 *r ^= ((x >> k) & 0x11).wrapping_mul(mk);
             }
         }
+    }
+
+    /// Products of each scalar with each bit of a byte.
+    #[inline(always)]
+    fn bit_products<const N: usize>(scalars: [u8; N]) -> [[u8; N]; 8] {
+        // Shift for the high nibble, which is a separate element.
+        let mut bits: [_; 8] = multiples_of_each(scalars, Self::double);
+        let (low, high) = bits.split_at_mut(4);
+        for (high, low) in high.iter_mut().zip(low) {
+            for (high, &mut low) in high.iter_mut().zip(low) {
+                *high = low << 4;
+            }
+        }
+        bits
     }
 
     /// Multiplies by `x`.
