@@ -45,8 +45,9 @@ pub(crate) fn evaluate_public<P: Params>(pk: &[u8], s: &[u8]) -> Vec<u8> {
     // coefficient. With table lookups, products still lose for long m-vectors.
     // The bound is empirical, between the 1.3 MB of `UovIII`, where products
     // are 6% faster, and the 3.2 MB of `UovV`, where they are 11% slower, on an
-    // Apple M3 Max. Measure it again if multiplication changes.
-    if P::EXPANDED_VERIFYING_KEY_LEN > 2 << 20 {
+    // Apple M3 Max. Carry-less products win for all, by 8% for `UovV` on the
+    // same machine. Measure again if multiplication changes.
+    if !field::CARRY_LESS && P::EXPANDED_VERIFYING_KEY_LEN > 2 << 20 {
         return evaluate_in_buckets::<P>(p1, p2, p3, sv, so, mb);
     }
 
