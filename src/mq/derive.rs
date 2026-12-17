@@ -19,6 +19,13 @@ const PARALLEL_THRESHOLD: usize = 1 << 24;
 /// their results to stay in cache.
 const COLUMNS: usize = 8;
 
+/// Bytes from one column of a product to the next, for columns of `len` bytes.
+///
+/// Padding aligns all columns alike, so that the kernels can align stores.
+const fn padded(len: usize) -> usize {
+    len.next_multiple_of(16)
+}
+
 /// The elements of a row of `O` in the columns of a task.
 fn task_columns(o_row: &[u8], task: usize) -> &[u8] {
     let columns = &o_row[task * COLUMNS..];
@@ -89,8 +96,8 @@ fn add_p1_o<P: Params>(p2: &mut [u8], p1: &[u8], o: &[u8]) {
         }
     }
 
-    let mut product = SecretBytes::zeros(P::P2_LEN);
-    let stride = P::V * mb;
+    let stride = padded(P::V * mb);
+    let mut product = SecretBytes::zeros(P::M * stride);
     for_each_chunk(
         &mut product,
         COLUMNS * stride,
@@ -108,8 +115,8 @@ fn add_p1_o<P: Params>(p2: &mut [u8], p1: &[u8], o: &[u8]) {
 /// Turns `P1 * O + P2` into `S = (P1 + P1^T) * O + P2` or back.
 fn add_p1t_o<P: Params>(f: &mut [u8], p1: &[u8], o: &[u8]) {
     let mb = P::M_BYTES;
-    let mut product = SecretBytes::zeros(P::P2_LEN);
-    let stride = P::V * mb;
+    let stride = padded(P::V * mb);
+    let mut product = SecretBytes::zeros(P::M * stride);
     for_each_chunk(
         &mut product,
         COLUMNS * stride,
@@ -126,12 +133,13 @@ fn add_p1t_o<P: Params>(f: &mut [u8], p1: &[u8], o: &[u8]) {
     add_transposed::<P>(f, &product);
 }
 
-/// Adds the transpose of `src` (`M x V`) to `dst` (`V x M`).
+/// Adds the transpose of `src` (`M x V`, with [`padded`] rows) to `dst` (`V x M`).
 fn add_transposed<P: Params>(dst: &mut [u8], src: &[u8]) {
     let mb = P::M_BYTES;
+    let stride = padded(P::V * mb);
     for_each_chunk(dst, P::M * mb, parallel::<P>(), |j, dst_row| {
         for (i, x) in dst_row.chunks_exact_mut(mb).enumerate() {
-            field::add(x, &src[(i * P::V + j) * mb..][..mb]);
+            field::add(x, &src[i * stride + j * mb..][..mb]);
         }
     });
 }
@@ -140,14 +148,15 @@ fn add_transposed<P: Params>(dst: &mut [u8], src: &[u8]) {
 fn p3<P: Params>(f: &[u8], o: &[u8]) -> Vec<u8> {
     let mb = P::M_BYTES;
     let row_len = P::M * mb;
-    let mut square = SecretBytes::zeros(P::M * row_len);
+    let stride = padded(row_len);
+    let mut square = SecretBytes::zeros(P::M * stride);
     for_each_chunk(
         &mut square,
-        COLUMNS * row_len,
+        COLUMNS * stride,
         parallel::<P>(),
         |task, rows| {
             for (f_row, o_row) in f.chunks_exact(row_len).zip(o.chunks_exact(P::M)) {
-                P::Field::mul_add_each(rows, row_len, f_row, task_columns(o_row, task));
+                P::Field::mul_add_each(rows, stride, f_row, task_columns(o_row, task));
             }
         },
     );
@@ -156,9 +165,9 @@ fn p3<P: Params>(f: &[u8], o: &[u8]) -> Vec<u8> {
     for a in 0..P::M {
         for b in a..P::M {
             let start = p3.len();
-            p3.extend_from_slice(&square[a * row_len + b * mb..][..mb]);
+            p3.extend_from_slice(&square[a * stride + b * mb..][..mb]);
             if a != b {
-                field::add(&mut p3[start..], &square[b * row_len + a * mb..][..mb]);
+                field::add(&mut p3[start..], &square[b * stride + a * mb..][..mb]);
             }
         }
     }

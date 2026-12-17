@@ -42,6 +42,27 @@ const TAIL_MASK: [u8; 2 * BLOCK] = {
     mask
 };
 
+/// Bytes of `acc` before the first block boundary, or 0 if `acc` is shorter
+/// than a block.
+///
+/// Kernels handle these separately to align the rest, because stores that
+/// straddle cache lines are slow.
+#[inline(always)]
+fn unaligned_head(acc: &[u8]) -> usize {
+    if acc.len() < BLOCK {
+        return 0;
+    }
+    // The offset may be `usize::MAX`, in theory.
+    let head = acc.as_ptr().align_offset(BLOCK);
+    if head < BLOCK { head } else { 0 }
+}
+
+/// Selects the first `n` bytes of a block.
+#[inline(always)]
+fn head_mask<S: Simd>(simd: S, n: usize) -> u8x16<S> {
+    !u8x16::from_slice(simd, &TAIL_MASK[BLOCK - n..][..BLOCK])
+}
+
 /// All 16 XOR combinations of `basis`, ordered by index bits.
 #[inline(always)]
 fn span<S: Simd>(simd: S, basis: impl Iterator<Item = u8>) -> u8x16<S> {
@@ -180,6 +201,18 @@ fn kernel_each<'a, S: Simd, const G: usize>(
 
     let width = S::u8s::LEN;
     let mut at = 0;
+    // With a stride that is a multiple of `BLOCK`, all are aligned alike.
+    let head = unaligned_head(accs[0]);
+    if head > 0 {
+        let x = u8x16::from_slice(simd, &a[..BLOCK]) & head_mask(simd, head);
+        let (x_lo, x_hi) = (x & 0x0f, x >> 4);
+        for (acc, (lo, hi)) in accs.iter_mut().zip(tables) {
+            let acc = &mut acc[..BLOCK];
+            let r = u8x16::from_slice(simd, acc);
+            (r ^ lookup(x_lo, x_hi, lo, hi)).store_slice(acc);
+        }
+        at = head;
+    }
     if width > BLOCK {
         let wide = widen(simd, tables);
         while at + width <= len {
