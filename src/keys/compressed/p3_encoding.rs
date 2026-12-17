@@ -102,3 +102,68 @@ pub(super) fn prescribes_targets<P: Params>(p3: &[u8], r: &[u8]) -> bool {
     });
     ok
 }
+
+/// Proofs for small parameters with fully, partly and not prescribed entries.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::{
+        expander::Aes128Ctr,
+        field::{Gf16, Gf256},
+    };
+
+    macro_rules! proofs {
+        ($name:ident, $params:ident, $field:ty, $n:literal, $m:literal) => {
+            #[derive(Clone, Copy, Debug)]
+            struct $params;
+
+            impl Params for $params {
+                type Field = $field;
+                type Xof = shake::Shake256;
+                type Expander = Aes128Ctr;
+
+                const NAME: &'static str = stringify!($params);
+                const N: usize = $n;
+                const M: usize = $m;
+            }
+
+            mod $name {
+                use super::*;
+
+                const P3_LEN: usize = $params::P3_LEN;
+                const R_LEN: usize = $params::R_LEN;
+                const STRIPPED_LEN: usize = $params::COMPRESSED_P3_LEN;
+
+                #[kani::proof]
+                #[kani::unwind(21)]
+                fn restore_inverts_strip() {
+                    let () = $params::VALID;
+                    let p3: [u8; P3_LEN] = kani::any();
+                    let r: [u8; R_LEN] = kani::any();
+                    kani::assume(prescribes_targets::<$params>(&p3, &r));
+
+                    let mut restored = [0; P3_LEN];
+                    restore::<$params>(&strip::<$params>(&p3), &r, &mut restored);
+
+                    assert!(restored == p3);
+                }
+
+                #[kani::proof]
+                #[kani::unwind(21)]
+                fn strip_inverts_restore() {
+                    let stripped: [u8; STRIPPED_LEN] = kani::any();
+                    let r: [u8; R_LEN] = kani::any();
+
+                    let mut p3 = [0; P3_LEN];
+                    restore::<$params>(&stripped, &r, &mut p3);
+
+                    assert!(prescribes_targets::<$params>(&p3, &r));
+                    assert!(*strip::<$params>(&p3) == stripped);
+                }
+            }
+        };
+    }
+
+    proofs!(gf16, SmallGf16, Gf16, 10, 4);
+    proofs!(gf256, SmallGf256, Gf256, 8, 3);
+}

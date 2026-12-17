@@ -471,3 +471,205 @@ fn step<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
     let x = V::from_slice(simd, a);
     (V::from_slice(simd, acc) ^ product(x, lo, hi)).store_slice(acc);
 }
+
+/// Proofs for the scalar fallback, whose vectors are one block wide. They cover
+/// heads and tails, but neither wider vectors nor actual instructions.
+///
+/// Lengths and offsets are fixed, because proofs for all at once take too long.
+#[cfg(kani)]
+mod proofs {
+    use fearless_simd::Fallback;
+
+    use super::*;
+
+    /// Vectors per kernel call.
+    const G: usize = 2;
+
+    /// Index of the first scalar of a kernel call.
+    const FIRST: usize = 3;
+
+    fn any_below(end: usize) -> usize {
+        let x = kani::any();
+        kani::assume(x < end);
+        x
+    }
+
+    /// The product of `x` with the scalar whose products with each bit of a
+    /// byte are `bits`.
+    fn reference(bits: [u8; 8], x: u8) -> u8 {
+        (0..8).fold(0, |r, k| r ^ (bits[k] & bit_mask(x >> k)))
+    }
+
+    /// Checks [`kernel`] for vectors of `LEN` bytes.
+    fn check_kernel<const LEN: usize>() {
+        let before: [u8; LEN] = kani::any();
+        let a: [u8; LEN] = kani::any();
+        let bits: [u8; 8] = kani::any();
+
+        let mut after = before;
+        kernel(Fallback::new(), &mut after, &a, &bits);
+
+        let i = any_below(LEN);
+        assert_eq!(after[i], before[i] ^ reference(bits, a[i]));
+    }
+
+    /// The products that [`kernel_many`] and [`kernel_each`] compute, for any
+    /// scalars.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn lookup_in_tables_multiplies() {
+        let bits: [[u8; BATCH]; 8] = kani::any();
+        let x: [u8; BLOCK] = kani::any();
+
+        let simd = Fallback::new();
+        let g = any_below(G);
+        let (lo, hi) = tables::<_, G>(simd, &bits, FIRST)[g];
+        let mut got = [0; BLOCK];
+        product(u8x16::from_slice(simd, &x), lo, hi).store_slice(&mut got);
+
+        let i = any_below(BLOCK);
+        assert_eq!(got[i], reference(bits.map(|m| m[FIRST + g]), x[i]));
+    }
+
+    // Symbolic execution of several table lookups takes too long. The kernels
+    // only need products to be bytewise and to map 0 to 0, so proofs of their
+    // indexing replace them by simpler ones that still depend on the scalar.
+
+    fn simple_tables<S: Simd, const G: usize>(
+        simd: S,
+        bits: &[[u8; BATCH]; 8],
+        first: usize,
+    ) -> [(u8x16<S>, u8x16<S>); G] {
+        let mut tables = [(u8x16::splat(simd, 0), u8x16::splat(simd, 0)); G];
+        for (g, table) in tables.iter_mut().enumerate() {
+            let [lo, hi] = [0, 4].map(|k| u8x16::splat(simd, bits[k][first + g]));
+            *table = (lo, hi);
+        }
+        tables
+    }
+
+    fn simple_lookup<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
+        x_lo: V,
+        x_hi: V,
+        lo: V,
+        hi: V,
+    ) -> V {
+        (x_lo & lo) ^ (x_hi & hi)
+    }
+
+    /// The product of `x` with scalar `FIRST + g` under these replacements.
+    fn simple_product(bits: &[[u8; BATCH]; 8], g: usize, x: u8) -> u8 {
+        (x & 0xf & bits[0][FIRST + g]) ^ ((x >> 4) & bits[4][FIRST + g])
+    }
+
+    /// Checks [`kernel_many`] for vectors of `LEN` bytes.
+    fn check_kernel_many<const LEN: usize>() {
+        let before: [u8; LEN] = kani::any();
+        let a: [[u8; LEN]; G] = kani::any();
+        let bits: [[u8; BATCH]; 8] = kani::any();
+
+        let mut after = before;
+        kernel_many::<_, G>(Fallback::new(), &mut after, a.as_flattened(), &bits, FIRST);
+
+        let i = any_below(LEN);
+        let want = (0..G).fold(before[i], |r, g| r ^ simple_product(&bits, g, a[g][i]));
+        assert_eq!(after[i], want);
+    }
+
+    /// Checks [`kernel_each`] for vectors of `LEN` bytes. Bytes around the
+    /// vectors must not change.
+    fn check_kernel_each<const LEN: usize>() {
+        const START: usize = 2;
+        const STRIDE: usize = 20;
+        const TOTAL: usize = START + G * STRIDE;
+
+        let before: [u8; TOTAL] = kani::any();
+        let a: [u8; LEN] = kani::any();
+        let bits: [[u8; BATCH]; 8] = kani::any();
+
+        let mut after = before;
+        let mut accs = after[START..].chunks_mut(STRIDE);
+        kernel_each::<_, G>(Fallback::new(), &mut accs, &a, &bits, FIRST);
+
+        let i = any_below(TOTAL);
+        let want = (0..G).fold(before[i], |r, g| {
+            let start = START + g * STRIDE;
+            if (start..start + LEN).contains(&i) {
+                r ^ simple_product(&bits, g, a[i - start])
+            } else {
+                r
+            }
+        });
+        assert_eq!(after[i], want);
+    }
+
+    /// What [`kernel_each`] relies on, whatever the address.
+    #[kani::proof]
+    fn unaligned_head_is_within_first_block() {
+        let buffer = [0; 3 * BLOCK];
+        let (start, len) = (any_below(BLOCK), any_below(2 * BLOCK + 1));
+        let head = unaligned_head(&buffer[start..][..len]);
+        assert!(head < BLOCK && (head == 0 || len >= BLOCK));
+    }
+
+    macro_rules! proofs {
+        ($($name:ident: $len:literal;)*) => {$(
+            mod $name {
+                use super::*;
+
+                #[kani::proof]
+                #[kani::unwind(21)]
+                fn kernel_is_bytewise() {
+                    check_kernel::<$len>();
+                }
+
+                #[kani::proof]
+                #[kani::unwind(21)]
+                #[kani::stub(tables, simple_tables)]
+                #[kani::stub(lookup, simple_lookup)]
+                fn kernel_many_is_bytewise() {
+                    check_kernel_many::<$len>();
+                }
+            }
+        )*};
+    }
+
+    proofs! {
+        short: 3;
+        block: 16;
+        block_and_tail: 19;
+    }
+
+    /// Proofs for a given result of [`unaligned_head`]. Kani does not resolve
+    /// addresses, which would make the number of blocks appear unbounded.
+    macro_rules! proofs_with_head {
+        ($($name:ident: $len:literal, $head:literal;)*) => {$(
+            mod $name {
+                use super::*;
+
+                fn head(_: &[u8]) -> usize {
+                    $head
+                }
+
+                #[kani::proof]
+                #[kani::unwind(21)]
+                #[kani::stub(unaligned_head, head)]
+                #[kani::stub(tables, simple_tables)]
+                #[kani::stub(lookup, simple_lookup)]
+                fn kernel_each_is_bytewise() {
+                    check_kernel_each::<$len>();
+                }
+            }
+        )*};
+    }
+
+    proofs_with_head! {
+        each_short: 3, 0;
+        each_block: 16, 0;
+        each_block_and_tail: 19, 0;
+        each_head_and_tail: 16, 5;
+        each_head_block_and_tail: 19, 1;
+        each_head_and_block: 19, 3;
+        each_head_and_long_tail: 19, 4;
+    }
+}
