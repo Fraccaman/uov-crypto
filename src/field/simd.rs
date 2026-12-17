@@ -3,6 +3,8 @@
 //! Kernels return whether they did the work. If not, `acc` is unchanged and
 //! the caller must use portable code.
 
+#[cfg(all(feature = "simd", target_arch = "aarch64", not(kani)))]
+pub(super) mod pmull;
 #[cfg(all(
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
@@ -42,6 +44,43 @@ pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many, mul_add_tria
 pub(super) use self::unsupported::{
     add_selected, mul_add, mul_add_each, mul_add_many, mul_add_rows, mul_add_triangle,
 };
+
+/// GF(256) kernels with carry-less products, which only aarch64 has. Kani does
+/// not model the instructions.
+#[cfg(not(all(feature = "simd", target_arch = "aarch64", not(kani))))]
+pub(super) mod pmull {
+    pub(in crate::field) const SUPPORTED: bool = false;
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add(_: &mut [u8], _: &[u8], _: u8) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_many(_: &mut [u8], _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_triangle(_: &mut [u8], _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_each(_: &mut [u8], _: usize, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_rows<'a>(
+        _: &mut [u8],
+        _: usize,
+        _: impl Iterator<Item = &'a [u8]>,
+        _: &[u8],
+    ) -> bool {
+        false
+    }
+}
 
 /// Scalars whose bit products are computed together.
 const BATCH: usize = 16;

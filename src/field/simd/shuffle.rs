@@ -32,7 +32,7 @@ const INDEX_BITS: [[u8; BLOCK]; 4] = {
 };
 
 /// The `BLOCK` bytes from index `n` on select the last `n` bytes of a block.
-const TAIL_MASK: [u8; 2 * BLOCK] = {
+pub(super) const TAIL_MASK: [u8; 2 * BLOCK] = {
     let mut mask = [0; 2 * BLOCK];
     let mut i = BLOCK;
     while i < 2 * BLOCK {
@@ -206,12 +206,24 @@ fn kernel_each<'a, S: Simd, const G: usize>(
     bits: &[[u8; BATCH]; 8],
     first: usize,
 ) {
+    let tables = tables::<S, G>(simd, bits, first);
+    add_each(simd, accs, a, tables);
+}
+
+/// Adds the products of `a` with `G` scalars, given as their nibble products
+/// like those of [`tables`], to the next `G` vectors.
+#[inline(always)]
+pub(super) fn add_each<'a, S: Simd, const G: usize>(
+    simd: S,
+    accs: &mut impl Iterator<Item = &'a mut [u8]>,
+    a: &[u8],
+    tables: [(u8x16<S>, u8x16<S>); G],
+) {
     let len = a.len();
     let mut accs: [&mut [u8]; G] = core::array::from_fn(|_| {
         let acc = accs.next().expect("there is a vector per scalar");
         &mut acc[..len]
     });
-    let tables = tables::<S, G>(simd, bits, first);
 
     let width = S::u8s::LEN;
     let mut at = 0;
@@ -510,7 +522,13 @@ fn kernel<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], bits: &[u8; 8]) {
         span(simd, bits[..4].iter().copied()),
         span(simd, bits[4..].iter().copied()),
     );
+    add_product(simd, acc, a, lo, hi);
+}
 
+/// Adds to `acc` the product of `a` with the scalar whose nibble products are
+/// `lo` and `hi`, like those of [`tables`].
+#[inline(always)]
+pub(super) fn add_product<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], lo: u8x16<S>, hi: u8x16<S>) {
     let width = S::u8s::LEN;
     let (lo_wide, hi_wide) = (S::u8s::block_splat(lo), S::u8s::block_splat(hi));
     let mut acc = acc.chunks_exact_mut(width);
@@ -538,7 +556,11 @@ fn kernel<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], bits: &[u8; 8]) {
 /// Multiplies by the scalar with nibble products `lo` and `hi`. Indices stay
 /// below 16, where all platforms agree.
 #[inline(always)]
-fn product<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(x: V, lo: V, hi: V) -> V {
+pub(super) fn product<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
+    x: V,
+    lo: V,
+    hi: V,
+) -> V {
     lookup(x & 0x0f, x >> 4, lo, hi)
 }
 

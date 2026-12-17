@@ -15,13 +15,12 @@ const BLOCK: usize = 16;
 
 /// Registers for the sum of a row. SSE4.2 and AVX2 have 16 in all, and need
 /// some for tables and temporaries.
-const MAX_SUMS: usize = 8;
+pub(super) const MAX_SUMS: usize = 8;
 
 /// Multiplication by scalars that are prepared in advance.
 ///
-/// Another way to multiply, such as with carry-less products, can implement
-/// this and share [`run`].
-trait Multiplier<S: Simd, V>: Copy {
+/// Carry-less products implement this too, in the sibling module `pmull`.
+pub(super) trait Multiplier<S: Simd, V>: Copy {
     /// A scalar in the form that is stored.
     type Prepared;
 
@@ -179,7 +178,7 @@ fn run_nibbles<'a, S: Simd>(
 
 /// Dispatches on the number of registers that a vector of `len` bytes takes.
 #[inline(always)]
-fn run<'a, S, V, M>(
+pub(super) fn run<'a, S, V, M>(
     simd: S,
     accs: &mut [u8],
     len: usize,

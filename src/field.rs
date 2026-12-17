@@ -5,7 +5,8 @@
 //! type and use it as [`Params::Field`](crate::Params::Field).
 //!
 //! With the `simd` feature, [`Gf16`] and [`Gf256`] use NEON, SSE4.2 or AVX2
-//! where available.
+//! where available. On AArch64, [`Gf256`] sums carry-less products (PMULL)
+//! where it multiplies a vector by several scalars.
 
 mod gf16;
 mod gf256;
@@ -138,6 +139,10 @@ pub trait BinaryField: 'static {
         false
     }
 }
+
+/// Whether [`Gf256`] multiplies with carry-less products, rather than table
+/// lookups, in [`BinaryField::mul_add_rows`].
+pub(crate) const CARRY_LESS: bool = simd::pmull::SUPPORTED;
 
 /// Adds the `rows` whose mask is `0xff`, rather than 0, to `acc`. Rows are as
 /// long as `acc`, which is a multiple of 16 bytes.
