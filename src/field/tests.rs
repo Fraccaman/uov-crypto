@@ -49,6 +49,54 @@ fn check_mul_add_many<F: BinaryField>(acc: &[u8], a: &[u8], scalars: &[u8]) {
     assert_eq!(got, want);
 }
 
+fn check_mul_add_triangle<F: BinaryField>(accs: &[u8], a: &[u8], scalars: &[u8]) {
+    let mut got = accs.to_vec();
+    F::mul_add_triangle(&mut got, a, scalars);
+    let mut want = accs.to_vec();
+    let mut entries = a.chunks_exact(accs.len() / scalars.len());
+    for (i, acc) in want
+        .chunks_exact_mut(accs.len() / scalars.len())
+        .enumerate()
+    {
+        for &scalar in &scalars[i..] {
+            F::mul_add(acc, entries.next().unwrap(), scalar);
+        }
+    }
+    assert_eq!(got, want);
+}
+
+/// Checks [`BinaryField::mul_add_quadratic_form`] against
+/// [`BinaryField::mul_add_triangle`], which `check_mul_add_triangle` checks.
+fn check_mul_add_quadratic_form<F: BinaryField>(acc: &[u8], a: &[u8], x: &[u8]) {
+    let mut got = acc.to_vec();
+    F::mul_add_quadratic_form(&mut got, a, x);
+    let mut a_x = acc.repeat(x.len());
+    a_x.fill(0);
+    F::mul_add_triangle(&mut a_x, a, x);
+    let mut want = acc.to_vec();
+    F::mul_add_many(&mut want, &a_x, x);
+    assert_eq!(got, want);
+}
+
+/// Only the required methods, to check the defaults of the others.
+struct Plain;
+
+impl BinaryField for Plain {
+    const BITS: usize = 8;
+
+    fn mul(a: u8, b: u8) -> u8 {
+        Gf256::mul(a, b)
+    }
+
+    fn inv(a: u8) -> u8 {
+        Gf256::inv(a)
+    }
+
+    fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
+        Gf256::mul_add_bitsliced(acc, a, scalar);
+    }
+}
+
 fn check_mul_add_each<F: BinaryField>(
     accs: &[u8],
     offset: usize,
@@ -141,6 +189,68 @@ fn mul_add_rows_is_repeated_mul_add() {
         check_mul_add_rows::<Gf256>(&accs[..len], len, row, &[9], &scalars);
         check_mul_add_rows::<Gf16>(&accs[..len], len, row, &[9], &scalars);
     }
+}
+
+/// Covers lengths around every vector boundary, up to several passes of the
+/// widest vectors, and one batch of scalars more than fits.
+#[test]
+fn mul_add_many_handles_every_length() {
+    let bytes: Vec<u8> = (0..17 * 420)
+        .map(|i| ((i * 167) >> 3) as u8 ^ 0x5c)
+        .collect();
+    for len in 0..=420 {
+        for count in [1, 2, 16, 17] {
+            let scalars = &bytes[7..][..count];
+            check_mul_add_many::<Gf256>(&bytes[..len], &bytes[..count * len], scalars);
+            let scalars: Vec<u8> = scalars.iter().map(|x| x & 0xf).collect();
+            check_mul_add_many::<Gf16>(&bytes[..len], &bytes[..count * len], &scalars);
+        }
+    }
+}
+
+/// Covers lengths around every vector boundary.
+#[test]
+fn mul_add_triangle_handles_every_length() {
+    let bytes: Vec<u8> = (0..18 * 19 / 2 * 100)
+        .map(|i| ((i * 167) >> 3) as u8 ^ 0x5c)
+        .collect();
+    for len in 1..=100 {
+        for n in [1, 2, 5, 16, 18] {
+            let (accs, a) = (&bytes[3..][..n * len], &bytes[..n * (n + 1) / 2 * len]);
+            let scalars = &bytes[7..][..n];
+            check_mul_add_triangle::<Gf256>(accs, a, scalars);
+            check_mul_add_triangle::<Plain>(accs, a, scalars);
+            let acc = &accs[..len];
+            check_mul_add_quadratic_form::<Gf256>(acc, a, scalars);
+            check_mul_add_quadratic_form::<Plain>(acc, a, scalars);
+            let mut got = acc.to_vec();
+            Gf256::mul_add_quadratic_form(&mut got, a, scalars);
+            let mut plain = acc.to_vec();
+            Plain::mul_add_quadratic_form(&mut plain, a, scalars);
+            assert_eq!(got, plain);
+            let scalars: Vec<u8> = scalars.iter().map(|x| x & 0xf).collect();
+            check_mul_add_triangle::<Gf16>(accs, a, &scalars);
+            check_mul_add_quadratic_form::<Gf16>(&accs[..len], a, &scalars);
+        }
+    }
+}
+
+#[test]
+fn mul_add_triangle_accepts_empty_matrices() {
+    Gf256::mul_add_triangle(&mut [], &[], &[]);
+    Gf256::mul_add_triangle(&mut [], &[], &[1, 2, 3]);
+}
+
+#[test]
+#[should_panic = "assertion `left == right` failed"]
+fn mul_add_triangle_rejects_wrong_lengths() {
+    Gf256::mul_add_triangle(&mut [0; 8], &[1; 11], &[1, 2]);
+}
+
+#[test]
+#[should_panic = "assertion `left == right` failed"]
+fn mul_add_quadratic_form_rejects_wrong_lengths() {
+    Gf256::mul_add_quadratic_form(&mut [0; 4], &[1; 11], &[1, 2]);
 }
 
 #[test]

@@ -17,7 +17,7 @@ mod trapdoor;
 pub(crate) use self::{
     derive::{derive_p3, derive_s, derive_s_and_p3, p2_column_dot, recover_p2_and_p3, s_column},
     public::evaluate_public,
-    trapdoor::{dot, unpack_o, vinegar_p1, vinegar_s, vinegar_s_implicit},
+    trapdoor::{dot, unpack_o, vinegar_p1, vinegar_p1_vinegar, vinegar_s, vinegar_s_implicit},
 };
 
 /// Rows of an upper-triangular matrix of m-vectors.

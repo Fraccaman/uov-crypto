@@ -16,6 +16,8 @@ mod tests;
 
 use core::hint::black_box;
 
+use crate::secret::SecretBytes;
+
 pub(crate) use self::packed::{add, add_at, add_run, get, pack, packed_len, unpack};
 pub use self::{gf16::Gf16, gf256::Gf256};
 
@@ -54,6 +56,38 @@ pub trait BinaryField: 'static {
         for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
             Self::mul_add(acc, a, scalar);
         }
+    }
+
+    /// Computes `accs[i] += scalars[i] * a[i][i] + scalars[i + 1] * a[i][i + 1] +
+    /// ...` for an upper triangular matrix `a` of packed vectors, stored by rows
+    /// without the zeros. `accs` concatenates one vector per scalar.
+    ///
+    /// Defaults to [`mul_add_many`](Self::mul_add_many) for each row. Override
+    /// it if rows can share work on the scalars.
+    ///
+    /// # Panics
+    ///
+    /// If the lengths do not match.
+    #[inline]
+    fn mul_add_triangle(accs: &mut [u8], a: &[u8], scalars: &[u8]) {
+        check_triangle(accs.len(), a, scalars);
+        triangle_by_rows::<Self>(accs, a, scalars);
+    }
+
+    /// Computes `acc += x^T * a * x`, the quadratic form of the upper triangular
+    /// matrix `a` of packed vectors of the length of `acc`, stored by rows
+    /// without the zeros.
+    ///
+    /// Defaults to a [`mul_add`](Self::mul_add) per row of `a`, then
+    /// [`mul_add_many`](Self::mul_add_many). Override it if
+    /// [`mul_add_triangle`](Self::mul_add_triangle) is faster for `a * x`.
+    ///
+    /// # Panics
+    ///
+    /// If the lengths do not match.
+    #[inline]
+    fn mul_add_quadratic_form(acc: &mut [u8], a: &[u8], x: &[u8]) {
+        quadratic_form::<Self>(acc, a, x, |_| false);
     }
 
     /// Computes `acc_i += scalars[i] * a` for every scalar, where `acc_i` is
@@ -112,6 +146,57 @@ fn check_strided(accs: &[u8], stride: usize, a: &[u8], scalars: &[u8]) {
     if let Some(last) = scalars.len().checked_sub(1) {
         assert!(last * stride + a.len() <= accs.len());
     }
+}
+
+/// Checks the arguments of [`BinaryField::mul_add_triangle`], given the length
+/// of `accs`.
+#[inline(always)]
+fn check_triangle(accs_len: usize, a: &[u8], scalars: &[u8]) {
+    let n = scalars.len();
+    let len = accs_len.checked_div(n).unwrap_or(0);
+    assert_eq!(accs_len, n * len);
+    assert_eq!(a.len(), n * (n + 1) / 2 * len);
+}
+
+/// [`BinaryField::mul_add_triangle`], row by row.
+#[inline]
+fn triangle_by_rows<F: BinaryField + ?Sized>(accs: &mut [u8], mut a: &[u8], scalars: &[u8]) {
+    let len = accs.len().checked_div(scalars.len()).unwrap_or(0);
+    for (i, acc) in accs.chunks_exact_mut(len.max(1)).enumerate() {
+        let scalars = &scalars[i..];
+        let (row, rest) = a.split_at(scalars.len() * len);
+        F::mul_add_many(acc, row, scalars);
+        a = rest;
+    }
+}
+
+/// [`BinaryField::mul_add_quadratic_form`], with `triangle` for `a * x` if it
+/// returns `true` (like the accelerated kernels).
+///
+/// The accelerated kernels sum `a * x` in 16-byte vectors, and redo the bytes
+/// by which they overrun a vector of `a`. On an Apple M3, that is faster for
+/// overruns of 3 bytes in 45 ([`UovIp`](crate::UovIp)), but slower for 8 in 72
+/// ([`UovIII`](crate::UovIII)).
+#[inline(always)]
+fn quadratic_form<F: BinaryField + ?Sized>(
+    acc: &mut [u8],
+    mut a: &[u8],
+    x: &[u8],
+    triangle: impl FnOnce(&mut [u8]) -> bool,
+) {
+    let len = acc.len();
+    check_triangle(x.len() * len, a, x);
+    let mut products = SecretBytes::zeros(x.len() * len);
+    let overrun = len.next_multiple_of(16) - len;
+    if overrun * 15 > len || !triangle(&mut products) {
+        // x^T * a, which multiplies runs as long as the rows of `a`.
+        for (i, &xi) in x.iter().enumerate() {
+            let (row, rest) = a.split_at((x.len() - i) * len);
+            F::mul_add(&mut products[i * len..], row, xi);
+            a = rest;
+        }
+    }
+    F::mul_add_many(acc, &products, x);
 }
 
 /// `0xff` if the lowest bit of `x` is set, else 0.

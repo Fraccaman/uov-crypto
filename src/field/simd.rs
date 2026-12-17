@@ -23,13 +23,15 @@ pub(super) use self::rows::mul_add_rows;
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 ))]
-pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many};
+pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many, mul_add_triangle};
 
 #[cfg(not(all(
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 )))]
-pub(super) use self::unsupported::{mul_add, mul_add_each, mul_add_many, mul_add_rows};
+pub(super) use self::unsupported::{
+    mul_add, mul_add_each, mul_add_many, mul_add_rows, mul_add_triangle,
+};
 
 /// Scalars whose bit products are computed together.
 const BATCH: usize = 16;
@@ -48,6 +50,16 @@ mod unsupported {
 
     #[inline(always)]
     pub(in crate::field) fn mul_add_many(
+        _: &mut [u8],
+        _: &[u8],
+        _: &[u8],
+        _: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+    ) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_triangle(
         _: &mut [u8],
         _: &[u8],
         _: &[u8],
