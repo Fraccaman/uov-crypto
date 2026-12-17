@@ -3,6 +3,22 @@
 //! Kernels return whether they did the work. If not, `acc` is unchanged and
 //! the caller must use portable code.
 
+// Plain integer code, tested on every target.
+#[cfg(any(
+    test,
+    all(
+        feature = "simd",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(kani)
+    )
+))]
+mod affine;
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(kani)
+))]
+pub(super) mod gfni;
 #[cfg(all(feature = "simd", target_arch = "aarch64", not(kani)))]
 pub(super) mod pmull;
 #[cfg(all(
@@ -73,6 +89,61 @@ pub(super) mod pmull {
 
     #[inline(always)]
     pub(in crate::field) fn mul_add_rows<'a>(
+        _: &mut [u8],
+        _: usize,
+        _: impl Iterator<Item = &'a [u8]>,
+        _: &[u8],
+    ) -> bool {
+        false
+    }
+}
+
+/// GF(256) and GF(16) kernels with GFNI, which only x86 has, and only with
+/// AVX-512 as fearless_simd enables it. Kani does not model the instructions.
+#[cfg(not(all(
+    feature = "simd",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(kani)
+)))]
+pub(super) mod gfni {
+    /// Fields that GFNI multiplies.
+    pub(in crate::field) trait Gfni {}
+
+    impl Gfni for crate::field::Gf16 {}
+    impl Gfni for crate::field::Gf256 {}
+
+    #[inline(always)]
+    pub(in crate::field) fn available() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add<F: Gfni>(_: &mut [u8], _: &[u8], _: u8) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_many<F: Gfni>(_: &mut [u8], _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_triangle<F: Gfni>(_: &mut [u8], _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_each<F: Gfni>(
+        _: &mut [u8],
+        _: usize,
+        _: &[u8],
+        _: &[u8],
+    ) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_rows<'a, F: Gfni>(
         _: &mut [u8],
         _: usize,
         _: impl Iterator<Item = &'a [u8]>,

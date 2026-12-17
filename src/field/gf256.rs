@@ -26,6 +26,7 @@ impl BinaryField for Gf256 {
     fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
         assert_eq!(acc.len(), a.len());
         if !simd::pmull::mul_add(acc, a, scalar)
+            && !simd::gfni::mul_add::<Self>(acc, a, scalar)
             && !simd::mul_add(acc, a, || multiples(scalar, Self::double))
         {
             Self::mul_add_bitsliced(acc, a, scalar);
@@ -35,7 +36,9 @@ impl BinaryField for Gf256 {
     #[inline]
     fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) {
         assert_eq!(a.len(), acc.len() * scalars.len());
-        if simd::pmull::mul_add_many(acc, a, scalars) {
+        if simd::pmull::mul_add_many(acc, a, scalars)
+            || simd::gfni::mul_add_many::<Self>(acc, a, scalars)
+        {
             return;
         }
         let accelerated = simd::mul_add_many(acc, a, scalars, |scalars| {
@@ -51,7 +54,9 @@ impl BinaryField for Gf256 {
     #[inline]
     fn mul_add_triangle(accs: &mut [u8], a: &[u8], scalars: &[u8]) {
         check_triangle(accs.len(), a, scalars);
-        if simd::pmull::mul_add_triangle(accs, a, scalars) {
+        if simd::pmull::mul_add_triangle(accs, a, scalars)
+            || simd::gfni::mul_add_triangle::<Self>(accs, a, scalars)
+        {
             return;
         }
         if !simd::mul_add_triangle(accs, a, scalars, |scalars| {
@@ -75,17 +80,23 @@ impl BinaryField for Gf256 {
                 return;
             }
         }
+        // With GFNI, products by rows store every product, and the triangle
+        // wastes the overrun: an estimate finds them even, so the rule of
+        // `quadratic_form` stays, unmeasured.
         quadratic_form::<Self>(acc, a, x, |a_x| {
-            simd::mul_add_triangle(a_x, a, x, |scalars| {
-                multiples_of_each(scalars, Self::double)
-            })
+            simd::gfni::mul_add_triangle::<Self>(a_x, a, x)
+                || simd::mul_add_triangle(a_x, a, x, |scalars| {
+                    multiples_of_each(scalars, Self::double)
+                })
         });
     }
 
     #[inline]
     fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) {
         check_strided(accs, stride, a, scalars);
-        if simd::pmull::mul_add_each(accs, stride, a, scalars) {
+        if simd::pmull::mul_add_each(accs, stride, a, scalars)
+            || simd::gfni::mul_add_each::<Self>(accs, stride, a, scalars)
+        {
             return;
         }
         let accelerated = simd::mul_add_each(accs, stride, a, scalars, |scalars| {
@@ -108,6 +119,10 @@ impl BinaryField for Gf256 {
         // Carry-less products replace table lookups where both exist.
         if simd::pmull::SUPPORTED {
             return simd::pmull::mul_add_rows(accs, len, rows, scalars);
+        }
+        // Table lookups decline the same lengths as GFNI.
+        if simd::gfni::available() {
+            return simd::gfni::mul_add_rows::<Self>(accs, len, rows, scalars);
         }
         simd::mul_add_rows(accs, len, rows, scalars, |scalars| {
             multiples_of_each(scalars, Self::double)
