@@ -122,7 +122,12 @@ impl<P: Params> CompressedSigningKey<P> {
         let (key, generated) = draw::<P, R>(rng)?;
         let Public { p1, p2, r } = generated.public;
         let p3 = mq::derive_p3::<P>(&p1, p2, &key.o);
-        let verifying_key = CompressedVerifyingKey::from_parts(&generated.public_seed, &p3, &r);
+        // Not checked for decoded keys, which may be corrupted.
+        debug_assert!(
+            p3_encoding::prescribes_targets::<P>(&p3, &r),
+            "key generation did not prescribe the targets"
+        );
+        let verifying_key = CompressedVerifyingKey::from_parts(&generated.public_seed, &p3);
         Ok((key, verifying_key))
     }
 
@@ -196,33 +201,35 @@ impl<P: Params> CompressedSigningKey<P> {
     }
 
     /// Derives the verifying key.
+    ///
+    /// The result is only safe to publish if this key is intact, which
+    /// [`from_bytes`](Self::from_bytes) does not check: that of a corrupted key
+    /// can reveal secrets.
     pub fn verifying_key(&self) -> CompressedVerifyingKey<P> {
-        let (public_seed, Public { p1, p2, r }) = self.expand_parts();
+        let (public_seed, Public { p1, p2, .. }) = self.expand_parts();
         let p3 = mq::derive_p3::<P>(&p1, p2, &self.o);
-        CompressedVerifyingKey::from_parts(&public_seed, &p3, &r)
+        CompressedVerifyingKey::from_parts(&public_seed, &p3)
     }
 
     /// Derives both keys, faster than [`expand`](Self::expand) and
     /// [`verifying_key`](Self::verifying_key) separately.
     ///
     /// The signing key is expanded, for signing repeatedly. The verifying key
-    /// is the small [`CompressedVerifyingKey`], for publishing.
+    /// is the small [`CompressedVerifyingKey`], for publishing. As for
+    /// [`verifying_key`](Self::verifying_key), it is only safe to publish if
+    /// this key is intact.
     pub fn expand_keypair(&self) -> (ExpandedSigningKey<P>, CompressedVerifyingKey<P>) {
-        let (public_seed, Public { p1, p2, r }) = self.expand_parts();
+        let (public_seed, Public { p1, p2, .. }) = self.expand_parts();
         let (s, p3) = mq::derive_s_and_p3::<P>(&p1, p2, &self.o);
         (
             ExpandedSigningKey::from_parts(&self.seed, &self.o, p1, s),
-            CompressedVerifyingKey::from_parts(&public_seed, &p3, &r),
+            CompressedVerifyingKey::from_parts(&public_seed, &p3),
         )
     }
 }
 
 impl<P: Params> CompressedVerifyingKey<P> {
-    fn from_parts(public_seed: &[u8], p3: &[u8], r: &[u8]) -> Self {
-        debug_assert!(
-            p3_encoding::prescribes_targets::<P>(p3, r),
-            "key generation did not prescribe the targets"
-        );
+    fn from_parts(public_seed: &[u8], p3: &[u8]) -> Self {
         Self {
             bytes: [public_seed, &p3_encoding::strip::<P>(p3)]
                 .concat()

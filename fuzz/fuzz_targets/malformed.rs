@@ -84,6 +84,8 @@ fn check<P: Params>(input: &Input<'_>) {
         CompressedSigningKey::<P>::from_bytes,
     );
     let _ = compressed.try_sign_with_rng(rng, message);
+    let _ = compressed.verifying_key();
+    let _ = compressed.expand_keypair();
     decode(key, P::SECRET_SEED_LEN, CompactSigningKey::<P>::from_bytes);
 }
 
