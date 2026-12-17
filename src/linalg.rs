@@ -2,18 +2,16 @@
 
 #[cfg(test)]
 mod tests;
-mod transpose;
 
 use core::hint::black_box;
 
-use self::transpose::transpose;
 use crate::{
     field::{self, BinaryField},
     secret::SecretBytes,
 };
 
-/// Row alignment in bytes. Rows are padded to it and processed from a multiple
-/// of it, which avoids scalar tails.
+/// Column alignment in bytes. Columns are padded to it and updated from a
+/// multiple of it, which avoids scalar tails.
 const BLOCK: usize = 16;
 
 /// Solves `A x = b` for a square `A` of order `n`, given as packed columns.
@@ -33,12 +31,14 @@ pub(crate) fn solve_many<F: BinaryField>(
     n: usize,
     rhs: usize,
 ) -> Option<SecretBytes> {
-    let row_len = padded_len::<F>(n + rhs);
-    let mut rows = augment::<F>(a_cols, b_cols, n, rhs, row_len);
-    if !eliminate::<F>(&mut rows, n, row_len) {
+    let col_len = padded_len::<F>(n);
+    let mut cols = augment(a_cols, b_cols, n, rhs, col_len);
+    let mut mixed = SecretBytes::zeros(n * n);
+    if !eliminate::<F>(&mut cols, &mut mixed, n, col_len) {
         return None;
     }
-    Some(back_substitute::<F>(&rows, n, rhs, row_len))
+    let (a_cols, b_cols) = cols.split_at_mut(n * col_len);
+    Some(back_substitute::<F>(a_cols, b_cols, &mixed, n, col_len))
 }
 
 /// Bytes in a packed vector of `len` elements, rounded up to whole blocks.
@@ -46,91 +46,112 @@ fn padded_len<F: BinaryField>(len: usize) -> usize {
     field::packed_len::<F>(len).next_multiple_of(BLOCK)
 }
 
-/// Builds the augmented matrix `[A | B]` as packed rows.
-fn augment<F: BinaryField>(
-    a_cols: &[u8],
-    b_cols: &[u8],
-    n: usize,
-    rhs: usize,
-    row_len: usize,
-) -> SecretBytes {
-    let b_len = b_cols.len() / rhs;
-    let mut rows = SecretBytes::zeros(n * row_len);
-    transpose::<F>(a_cols, a_cols.len() / n, n, n, &mut rows, row_len);
-    for (c, col) in b_cols.chunks_exact(b_len).enumerate() {
-        for (r, row) in rows.chunks_exact_mut(row_len).enumerate() {
-            field::add_at::<F>(row, n + c, field::get::<F>(col, r));
+/// Builds the augmented matrix `[A | B]` as packed columns of `col_len` bytes.
+fn augment(a_cols: &[u8], b_cols: &[u8], n: usize, rhs: usize, col_len: usize) -> SecretBytes {
+    let mut cols = SecretBytes::zeros((n + rhs) * col_len);
+    let (a_out, b_out) = cols.split_at_mut(n * col_len);
+    for (src, out, count) in [(a_cols, a_out, n), (b_cols, b_out, rhs)] {
+        let len = src.len() / count;
+        for (src, out) in src.chunks_exact(len).zip(out.chunks_exact_mut(col_len)) {
+            out[..len].copy_from_slice(src);
         }
     }
-    rows
+    cols
 }
 
-/// Brings `[A | B]` to row echelon form with a unit diagonal.
+/// Applies to `[A | B]` the row operations that reduce `A` to the identity,
+/// block of rows by block of rows, working on columns.
 ///
-/// Returns whether `A` is invertible; if not, the rows are meaningless.
-fn eliminate<F: BinaryField>(rows: &mut [u8], n: usize, row_len: usize) -> bool {
+/// Pivot `i` scales row `i` and clears column `i` in the other rows of its
+/// block and in all rows below: every later column `j` gains `a_ij` times the
+/// pivot column, with `a_ii` replaced by `a_ii + 1` and the whole scaled by
+/// `1 / a_ii`. Rows above the block keep their entries, so that `A` becomes
+/// block upper triangular with identity blocks on the diagonal.
+///
+/// A zero pivot is fixed by adding every later column up to the first with a
+/// nonzero entry in row `i`, which substitutes `x_j = y_j + y_i` for those
+/// columns `j`. Row `i` of `mixed` records them as `0xff` masks, for
+/// [`back_substitute`] to undo.
+///
+/// Returns whether `A` is invertible; if not, the columns are meaningless.
+fn eliminate<F: BinaryField>(cols: &mut [u8], mixed: &mut [u8], n: usize, col_len: usize) -> bool {
     let mut singular = 0;
-    let mut unscaled = SecretBytes::zeros(row_len);
-    let mut masks = SecretBytes::zeros(n);
-    for i in 0..n {
-        // Columns left of the pivot are already zero.
+    let mut scaled = SecretBytes::zeros(col_len);
+    let mut row = SecretBytes::zeros(cols.len() / col_len);
+    for (i, masks) in mixed.chunks_exact_mut(n).enumerate() {
+        // Rows of earlier blocks are not updated.
         let start = i * F::BITS / 8 / BLOCK * BLOCK;
-        let (head, below) = rows.split_at_mut((i + 1) * row_len);
-        let pivot_row = &mut head[i * row_len..];
+        let (head, later) = cols.split_at_mut((i + 1) * col_len);
+        let pivot_col = &mut head[i * col_len..];
 
-        // Add rows to the pivot row until its pivot is nonzero. Selecting them
-        // from the pivot column alone makes the additions independent.
-        let masks = &mut masks[..n - i - 1];
-        let mut seen = field::get::<F>(pivot_row, i);
-        for (mask, row) in masks.iter_mut().zip(below.chunks_exact(row_len)) {
-            *mask = zero_mask(seen);
-            seen |= field::get::<F>(row, i);
+        let row = &mut row[i + 1..];
+        for (x, col) in row.iter_mut().zip(later.chunks_exact(col_len)) {
+            *x = field::get::<F>(col, i);
         }
+        // Columns of `B` are never mixed in, so `A` is singular if no column
+        // of `A` helps.
+        let masks = &mut masks[i + 1..];
+        let mut seen = field::get::<F>(pivot_col, i);
+        for (mask, &x) in masks.iter_mut().zip(&*row) {
+            *mask = seen;
+            seen |= x;
+        }
+        zero_masks(masks);
         singular |= zero_mask(seen);
-        add_selected(pivot_row, below, masks, start);
-        let pivot = field::get::<F>(pivot_row, i);
 
-        // Scale the pivot to one: row += (pivot^-1 - 1) * row.
-        unscaled[start..].copy_from_slice(&pivot_row[start..]);
-        F::mul_add(
-            &mut pivot_row[start..],
-            &unscaled[start..],
-            F::inv(pivot) ^ 1,
-        );
-
-        for row in below.chunks_exact_mut(row_len) {
-            let factor = field::get::<F>(row, i);
-            F::mul_add(&mut row[start..], &pivot_row[start..], factor);
+        // Inverting from the row alone does not wait for the columns.
+        let pivot = masks
+            .iter()
+            .zip(&*row)
+            .fold(field::get::<F>(pivot_col, i), |p, (mask, x)| p ^ (mask & x));
+        let inverse = F::inv(pivot);
+        if !field::add_selected(pivot_col, later, masks) {
+            add_selected(pivot_col, later, masks, 0);
         }
+
+        field::add_at::<F>(pivot_col, i, 1);
+        let scaled = &mut scaled[start..];
+        scaled.fill(0);
+        F::mul_add(scaled, &pivot_col[start..], inverse);
+        F::mul_add_each(&mut later[start..], col_len, scaled, row);
     }
     singular == 0
 }
 
-/// Solves the systems reduced by [`eliminate`], column by column.
+/// Solves the systems reduced by [`eliminate`], block by block from the last.
 ///
 /// Returns the concatenated unpacked solutions.
 fn back_substitute<F: BinaryField>(
-    rows: &[u8],
+    a_cols: &[u8],
+    b_cols: &mut [u8],
+    mixed: &[u8],
     n: usize,
-    rhs: usize,
-    row_len: usize,
+    col_len: usize,
 ) -> SecretBytes {
-    // Unit diagonal entries are included, but only affect unknowns already
-    // read.
-    let col_len = padded_len::<F>(n);
-    let mut upper = SecretBytes::zeros(n * col_len);
-    transpose::<F>(rows, row_len, n, n, &mut upper, col_len);
-
-    let mut solutions = SecretBytes::zeros(n * rhs);
-    let mut rest = SecretBytes::zeros(col_len);
-    for (c, x) in solutions.chunks_exact_mut(n).enumerate() {
-        rest.fill(0);
-        for (r, row) in rows.chunks_exact(row_len).enumerate() {
-            field::add_at::<F>(&mut rest, r, field::get::<F>(row, n + c));
+    let per_block = BLOCK * 8 / F::BITS;
+    let mut solutions = SecretBytes::zeros(n * (b_cols.len() / col_len));
+    for (x, rest) in solutions
+        .chunks_exact_mut(n)
+        .zip(b_cols.chunks_exact_mut(col_len))
+    {
+        for (block, cols) in a_cols.chunks(per_block * col_len).enumerate().rev() {
+            let first = block * per_block;
+            let x = &mut x[first..];
+            let count = x.len().min(per_block);
+            for (k, x) in x[..count].iter_mut().enumerate() {
+                *x = field::get::<F>(rest, first + k);
+            }
+            // Rows of this block and below are already read.
+            if block > 0 {
+                F::mul_add_many(rest, cols, &x[..count]);
+            }
         }
-        for (j, col) in upper.chunks_exact(col_len).enumerate().rev() {
-            x[j] = field::get::<F>(&rest, j);
-            F::mul_add(&mut rest, col, x[j]);
+        // The last substitution made is the first undone.
+        for (i, masks) in mixed.chunks_exact(n).enumerate().rev() {
+            let (head, later) = x.split_at_mut(i + 1);
+            for (x, mask) in later.iter_mut().zip(&masks[i + 1..]) {
+                *x ^= head[i] & mask;
+            }
         }
     }
     solutions
@@ -140,6 +161,15 @@ fn back_substitute<F: BinaryField>(
 #[inline(always)]
 fn zero_mask(x: u8) -> u8 {
     black_box((u16::from(x).wrapping_sub(1) >> 8) as u8)
+}
+
+/// [`zero_mask`] of each byte.
+fn zero_masks(xs: &mut [u8]) {
+    // Vectorizable, unlike `zero_mask`, with the masks hidden as a whole.
+    for x in black_box(&mut *xs) {
+        *x = ((!*x & x.wrapping_sub(1)) as i8 >> 7) as u8;
+    }
+    black_box(xs);
 }
 
 /// Adds the `rows` whose mask is `0xff`, rather than 0, to `acc`, from the
@@ -210,6 +240,16 @@ mod proofs {
             }
         }
         assert_eq!(after[i], want);
+    }
+
+    #[kani::proof]
+    fn zero_masks_flag_zeros() {
+        let before: [u8; 2] = kani::any();
+        let mut after = before;
+        zero_masks(&mut after);
+        for (x, mask) in before.iter().zip(after) {
+            assert_eq!(mask, if *x == 0 { 0xff } else { 0 });
+        }
     }
 
     /// One group of blocks, then a single block.
