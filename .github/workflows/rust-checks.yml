@@ -141,10 +141,15 @@ jobs:
         # With SIMD 128, the field arithmetic uses vectors; without, the
         # portable code.
         include:
+          # Regenerating the known-answer files takes minutes without SIMD.
+          # The simd128 job checks them on WebAssembly, and the native
+          # no-default-features job on the portable code.
           - name: portable
             rustflags: ""
+            test_args: -- --exact --skip uov_ip --skip uov_is --skip uov_iii --skip uov_v
           - name: simd128
             rustflags: -C target-feature=+simd128
+            test_args: ""
     steps:
       - uses: actions/checkout@v7
       - name: Set up Rust toolchain
@@ -163,7 +168,7 @@ jobs:
         run: just wasm-check
       # With WASI, which gives the tests a clock, files and randomness.
       - name: Run tests
-        run: just wasm-test --all-features
+        run: just wasm-test --all-features ${{ matrix.test_args }}
 
   msrv:
     name: Minimum Rust version
