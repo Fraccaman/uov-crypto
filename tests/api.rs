@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{ToyGf4, ToyGf16};
+use common::{ToyGf4, ToyGf16, ToyGf256};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use uov_crypto::{
     CompactSigningKey, CompactVerifyingKey, CompressedSigningKey, ExpandedSigningKey,
@@ -55,6 +55,7 @@ fn custom_parameters_round_trip() {
     for _ in 0..50 {
         round_trip::<ToyGf4>();
         round_trip::<ToyGf16>();
+        round_trip::<ToyGf256>();
     }
 }
 

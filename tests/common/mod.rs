@@ -3,7 +3,7 @@
 use uov_crypto::{
     Params,
     expander::XofExpander,
-    field::{BinaryField, Gf16},
+    field::{BinaryField, Gf16, Gf256},
     shake::{Shake128, Shake256},
 };
 
@@ -54,3 +54,4 @@ macro_rules! toy_params {
 
 toy_params!(ToyGf4, Gf4, 28, 8);
 toy_params!(ToyGf16, Gf16, 26, 8);
+toy_params!(ToyGf256, Gf256, 28, 8);

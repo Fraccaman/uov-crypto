@@ -1,0 +1,37 @@
+[package]
+name = "uov-crypto-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+uov-crypto = { path = ".." }
+
+# Keeps this crate out of any enclosing workspace.
+[workspace]
+
+[[bin]]
+name = "field"
+path = "fuzz_targets/field.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "round_trip"
+path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "malformed"
+path = "fuzz_targets/malformed.rs"
+test = false
+doc = false
+bench = false

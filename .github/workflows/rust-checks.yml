@@ -56,26 +56,51 @@ jobs:
         run: ${{ matrix.command.cmd }}
 
   tests:
-    name: Tests (${{ matrix.features.name }})
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # The features select different field arithmetic, so test each set.
-        features:
+        # Features, architectures and instruction sets select different field
+        # arithmetic, so test each.
+        include:
           - name: default
+            os: ubuntu-latest
             args: ""
           - name: all-features
+            os: ubuntu-latest
             args: --all-features
           - name: no-default-features
+            os: ubuntu-latest
             args: --no-default-features
+          - name: aarch64
+            os: ubuntu-24.04-arm
+            args: --all-features
+          # Without `std`, only instruction sets enabled at compile time are
+          # used. Otherwise, AVX2 would be detected.
+          - name: sse4.2
+            os: ubuntu-latest
+            args: --no-default-features --features simd
+            rustflags: -C target-feature=+sse4.2
     steps:
       - uses: actions/checkout@v7
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          cache-key: ${{ matrix.features.name }}
+          cache-key: ${{ matrix.name }}
+          rustflags: -D warnings ${{ matrix.rustflags }}
       - name: Install just
         uses: extractions/setup-just@v4
       - name: Run tests
-        run: just test ${{ matrix.features.args }}
+        run: just test ${{ matrix.args }}
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # `rust-version` in Cargo.toml.
+      - name: Install Rust 1.89
+        run: rustup toolchain install 1.89 --profile minimal
+      - name: Check the library
+        run: cargo +1.89 check --locked --all-features

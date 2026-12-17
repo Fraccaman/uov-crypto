@@ -24,6 +24,10 @@ clippy:
 test *args:
     cargo test --locked {{ args }}
 
+# Fuzz one target for some seconds (needs nightly and `cargo-fuzz`).
+fuzz target seconds="60":
+    cargo +nightly fuzz run {{ target }} -- -max_total_time={{ seconds }}
+
 # Build the benchmarks and run them under CodSpeed (needs `cargo-codspeed`).
 codspeed-build:
     cargo codspeed build --locked -m simulation

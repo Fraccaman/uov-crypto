@@ -10,6 +10,8 @@
 
 mod derive;
 mod public;
+#[cfg(test)]
+mod tests;
 mod trapdoor;
 
 pub(crate) use self::{

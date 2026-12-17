@@ -4,7 +4,7 @@ mod common;
 
 use std::convert::Infallible;
 
-use common::{ToyGf4, ToyGf16};
+use common::{ToyGf4, ToyGf16, ToyGf256};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use sha2::{Digest, Sha256};
 use uov_crypto::{
@@ -77,6 +77,7 @@ fn custom_parameters_round_trip() {
     for _ in 0..4 {
         round_trip::<ToyGf4>();
         round_trip::<ToyGf16>();
+        round_trip::<ToyGf256>();
     }
 }
 
