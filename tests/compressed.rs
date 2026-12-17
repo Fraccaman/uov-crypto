@@ -152,6 +152,22 @@ fn compressed_keys_have_no_compact_form() {
     check::<UovIs>();
 }
 
+/// Decoding only checks the length, so deriving keys must not panic.
+#[test]
+fn corrupted_keys_do_not_panic() {
+    fn check<P: Params>() {
+        let key = CompressedSigningKey::<P>::generate(&mut UnwrapErr(SysRng));
+        let mut bytes = key.to_bytes().to_vec();
+        *bytes.last_mut().unwrap() ^= 1;
+        let corrupted = CompressedSigningKey::<P>::from_bytes(&bytes).unwrap();
+        let (_, verifying_key) = corrupted.expand_keypair();
+        assert_eq!(corrupted.verifying_key(), verifying_key);
+        assert_ne!(key.verifying_key(), verifying_key);
+    }
+    check::<UovIp>();
+    check::<UovIs>();
+}
+
 /// A counter, for reproducible signatures. Insecure.
 struct CountingRng(u8);
 
