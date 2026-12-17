@@ -139,6 +139,15 @@ pub trait BinaryField: 'static {
     }
 }
 
+/// Adds the `rows` whose mask is `0xff`, rather than 0, to `acc`. Rows are as
+/// long as `acc`, which is a multiple of 16 bytes.
+///
+/// Returns `false`, leaving `acc` unchanged, if there is no SIMD kernel.
+#[inline]
+pub(crate) fn add_selected(acc: &mut [u8], rows: &[u8], masks: &[u8]) -> bool {
+    simd::add_selected(acc, rows, masks)
+}
+
 /// Checks the arguments of [`BinaryField::mul_add_each`].
 #[inline(always)]
 fn check_strided(accs: &[u8], stride: usize, a: &[u8], scalars: &[u8]) {
@@ -199,6 +208,64 @@ fn quadratic_form<F: BinaryField + ?Sized>(
     F::mul_add_many(acc, &products, x);
 }
 
+/// Inverses in the field GF(2)\[x\] / `modulus` of `ORDER` elements, given an
+/// element `g` that generates its multiplicative group: the inverse of `g^k` is
+/// `g^(ORDER - 1 - k)`.
+const fn inverses<const ORDER: usize>(modulus: u16, g: u8) -> [u8; ORDER] {
+    let mut powers = [0; ORDER];
+    let mut x = 1;
+    let mut k = 0;
+    while k < ORDER - 1 {
+        powers[k] = x;
+        // x *= g
+        let (mut product, mut bit) = (0u16, 0);
+        while bit < 8 {
+            product ^= ((g as u16 >> bit) & 1) * ((x as u16) << bit);
+            bit += 1;
+        }
+        let mut bit = 14;
+        while bit >= ORDER.ilog2() {
+            if product >> bit & 1 == 1 {
+                product ^= modulus << (bit - ORDER.ilog2());
+            }
+            bit -= 1;
+        }
+        x = product as u8;
+        k += 1;
+    }
+    let mut inverses = [0; ORDER];
+    let mut k = 0;
+    while k < ORDER - 1 {
+        inverses[powers[k] as usize] = powers[(ORDER - 1 - k) % (ORDER - 1)];
+        k += 1;
+    }
+    inverses
+}
+
+/// `table[index]`, read in constant time: every entry is read, and the index
+/// only takes part in arithmetic. The table has at most 256 entries.
+#[inline(always)]
+fn lookup(table: &[u8], index: u8) -> u8 {
+    /// Every index, as bytes, which unlike a range keeps the loop in byte
+    /// vectors.
+    const INDICES: [u8; 256] = {
+        let mut indices = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            indices[i] = i as u8;
+            i += 1;
+        }
+        indices
+    };
+
+    let index = black_box(index);
+    INDICES.iter().zip(table).fold(0, |r, (&i, &x)| {
+        // 0xff if `i == index`, else 0.
+        let d = i ^ index;
+        r | (x & ((!d & d.wrapping_sub(1)) as i8 >> 7) as u8)
+    })
+}
+
 /// `0xff` if the lowest bit of `x` is set, else 0.
 #[inline(always)]
 const fn bit_mask(x: u8) -> u8 {
@@ -232,4 +299,18 @@ fn multiples_of_each<const K: usize, const N: usize>(
         }
     }
     multiples
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn lookup_reads_the_entry() {
+        let table: [u8; 16] = kani::any();
+        let index: u8 = kani::any();
+        kani::assume(usize::from(index) < table.len());
+        assert_eq!(lookup(&table, index), table[usize::from(index)]);
+    }
 }

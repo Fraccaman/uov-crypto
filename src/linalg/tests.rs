@@ -78,7 +78,7 @@ fn reference<F: BinaryField>(mut rows: Vec<Vec<u8>>) -> Option<Vec<u8>> {
     Some(rows.iter().map(|row| row[n]).collect())
 }
 
-/// Compares with [`reference`] for rows of several blocks.
+/// Compares with [`reference`] for columns of several blocks.
 fn check_reference<F: BinaryField>(n: usize, entries: &[u8]) {
     let col_len = (n * F::BITS).div_ceil(8);
     let mut a = vec![0; n * col_len];
@@ -99,36 +99,79 @@ fn check_reference<F: BinaryField>(n: usize, entries: &[u8]) {
     assert_eq!(got, reference::<F>(rows));
 }
 
-fn check_transpose<F: BinaryField>(count: usize, len: usize, entries: &[u8]) {
-    let src_stride = field::packed_len::<F>(len);
-    let out_stride = padded_len::<F>(count);
-    let src = &entries[..count * src_stride];
-    let mut out = vec![0; len * out_stride];
-    transpose::<F>(src, src_stride, count, len, &mut out, out_stride);
+/// Fills a packed vector of `n` elements from a simple generator.
+fn random_column<F: BinaryField>(state: &mut u64, n: usize) -> Vec<u8> {
+    let mut col = vec![0; field::packed_len::<F>(n)];
+    for i in 0..n {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        field::add_at::<F>(&mut col, i, (*state >> 56) as u8 & (0xff >> (8 - F::BITS)));
+    }
+    col
+}
 
-    let mut want = vec![0; len * out_stride];
-    for s in 0..count {
-        for e in 0..len {
-            let x = field::get::<F>(&src[s * src_stride..], e);
-            field::add_at::<F>(&mut want[e * out_stride..], s, x);
+/// The columns of a random unit upper triangular matrix, in a random order.
+fn permuted_triangular<F: BinaryField>(n: usize, state: &mut u64) -> Vec<Vec<u8>> {
+    let mut cols: Vec<Vec<u8>> = (0..n)
+        .map(|j| {
+            let mut col = random_column::<F>(state, n);
+            for i in j..n {
+                let x = field::get::<F>(&col, i);
+                field::add_at::<F>(&mut col, i, x ^ u8::from(i == j));
+            }
+            col
+        })
+        .collect();
+    for j in (1..n).rev() {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        cols.swap(j, (*state >> 33) as usize % (j + 1));
+    }
+    cols
+}
+
+fn check_permuted<F: BinaryField>(n: usize, seed: u64, rhs: usize) {
+    let state = &mut { seed };
+    let a = permuted_triangular::<F>(n, state).concat();
+    let xs: Vec<Vec<u8>> = (0..rhs)
+        .map(|_| field::unpack::<F>(&random_column::<F>(state, n), n).to_vec())
+        .collect();
+    let bs: Vec<u8> = xs.iter().flat_map(|x| apply_n::<F>(&a, x, n)).collect();
+    let got = solve_many::<F>(&a, &bs, n, rhs).expect("the matrix is invertible");
+    assert_eq!(&got[..], xs.concat());
+}
+
+fn check_dependent<F: BinaryField>(n: usize, seed: u64) {
+    let state = &mut { seed };
+    let mut cols = permuted_triangular::<F>(n, state);
+    // Replace a column by a combination of the others.
+    let k = (*state >> 40) as usize % n;
+    let coefficients = field::unpack::<F>(&random_column::<F>(state, n), n);
+    let mut dependent = vec![0; cols[0].len()];
+    for (j, col) in cols.iter().enumerate() {
+        if j != k {
+            F::mul_add(&mut dependent, col, coefficients[j]);
         }
     }
-    assert_eq!(out, want);
+    cols[k] = dependent;
+    let a = cols.concat();
+    let b = random_column::<F>(state, n);
+    assert_eq!(solve::<F>(&a, &b, n), None);
+}
+
+/// [`apply`] for any order.
+fn apply_n<F: BinaryField>(a_cols: &[u8], x: &[u8], n: usize) -> Vec<u8> {
+    let col_len = a_cols.len() / n;
+    let mut b = vec![0; col_len];
+    for (col, &xi) in a_cols.chunks_exact(col_len).zip(x) {
+        F::mul_add(&mut b, col, xi);
+    }
+    b
 }
 
 proptest! {
-    #[test]
-    fn transpose_swaps_indices(
-        count in 1usize..40,
-        half_len in 1usize..20,
-        entries in proptest::collection::vec(any::<u8>(), 40 * 40),
-    ) {
-        check_transpose::<Gf256>(count, half_len, &entries);
-        check_transpose::<Gf256>(count, 2 * half_len, &entries);
-        check_transpose::<Gf16>(count, 2 * half_len, &entries);
-        check_transpose::<Gf16>(count, 2 * half_len - 1, &entries);
-    }
-
     #[test]
     fn matches_reference(
         n in 1usize..40,
@@ -138,6 +181,60 @@ proptest! {
         let entries: Vec<u8> = entries.iter().map(|x| x & mask).collect();
         check_reference::<Gf256>(n, &entries);
         check_reference::<Gf16>(n, &entries);
+    }
+
+    /// Orders around the block sizes of both fields, where columns end
+    /// exactly on a block or just past one.
+    #[test]
+    fn matches_reference_around_blocks(
+        n in proptest::sample::select(vec![15usize, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65]),
+        entries in proptest::collection::vec(any::<u8>(), 65 * 66),
+        mask in proptest::sample::select(vec![1u8, 0xff]),
+    ) {
+        let entries: Vec<u8> = entries.iter().map(|x| x & mask).collect();
+        check_reference::<Gf256>(n, &entries);
+        check_reference::<Gf16>(n, &entries);
+    }
+
+    /// Every pivot that a permutation moves is zero when reached.
+    #[test]
+    fn solves_permuted_triangular(
+        n in 1usize..70,
+        seed: u64,
+        rhs in 1usize..4,
+    ) {
+        check_permuted::<Gf256>(n, seed, rhs);
+        check_permuted::<Gf16>(n, seed, rhs);
+    }
+
+    #[test]
+    fn rejects_dependent_columns(
+        n in 2usize..70,
+        seed: u64,
+    ) {
+        check_dependent::<Gf256>(n, seed);
+        check_dependent::<Gf16>(n, seed);
+    }
+
+    /// The SIMD kernel, where there is one, agrees with the portable code.
+    #[test]
+    fn add_selected_kernels_agree(
+        blocks in 1usize..9,
+        selected in proptest::collection::vec(any::<bool>(), 0..20),
+        seed: u64,
+    ) {
+        let len = blocks * BLOCK;
+        let state = &mut { seed };
+        let acc = random_column::<Gf256>(state, len);
+        let rows: Vec<u8> = (0..selected.len()).flat_map(|_| random_column::<Gf256>(state, len)).collect();
+        let masks: Vec<u8> = selected.iter().map(|&s| if s { 0xff } else { 0 }).collect();
+        let mut want = acc.clone();
+        add_selected(&mut want, &rows, &masks, 0);
+        let mut got = acc.clone();
+        if !field::add_selected(&mut got, &rows, &masks) {
+            got = want.clone();
+        }
+        prop_assert_eq!(got, want);
     }
 
     #[test]

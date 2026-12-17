@@ -1,6 +1,6 @@
 use super::{
-    BinaryField, bit_mask, check_strided, check_triangle, multiples, multiples_of_each,
-    quadratic_form, simd, triangle_by_rows,
+    BinaryField, bit_mask, check_strided, check_triangle, inverses, lookup, multiples,
+    multiples_of_each, quadratic_form, simd, triangle_by_rows,
 };
 
 /// GF(16) = GF(2)\[x\] / (x^4 + x + 1), two elements per byte.
@@ -18,11 +18,7 @@ impl BinaryField for Gf16 {
 
     #[inline]
     fn inv(a: u8) -> u8 {
-        // a^14 = a^2 * a^4 * a^8
-        let a2 = Self::mul(a, a);
-        let a4 = Self::mul(a2, a2);
-        let a8 = Self::mul(a4, a4);
-        Self::mul(Self::mul(a2, a4), a8)
+        lookup(&Self::INVERSES, a)
     }
 
     #[inline]
@@ -86,6 +82,9 @@ impl BinaryField for Gf16 {
 }
 
 impl Gf16 {
+    /// `x` generates the multiplicative group.
+    const INVERSES: [u8; 16] = inverses(0b1_0011, 2);
+
     /// Length up to which the bitsliced kernel beats SIMD, measured on an
     /// Apple M3.
     const BITSLICED_MAX_LEN: usize = 15;

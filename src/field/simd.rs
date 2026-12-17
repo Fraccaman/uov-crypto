@@ -12,6 +12,11 @@ mod rows;
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 ))]
+mod select;
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+))]
 mod shuffle;
 
 #[cfg(all(
@@ -23,6 +28,11 @@ pub(super) use self::rows::mul_add_rows;
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 ))]
+pub(super) use self::select::add_selected;
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+))]
 pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many, mul_add_triangle};
 
 #[cfg(not(all(
@@ -30,7 +40,7 @@ pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many, mul_add_tria
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 )))]
 pub(super) use self::unsupported::{
-    mul_add, mul_add_each, mul_add_many, mul_add_rows, mul_add_triangle,
+    add_selected, mul_add, mul_add_each, mul_add_many, mul_add_rows, mul_add_triangle,
 };
 
 /// Scalars whose bit products are computed together.
@@ -42,6 +52,11 @@ const BATCH: usize = 16;
 )))]
 mod unsupported {
     use super::BATCH;
+
+    #[inline(always)]
+    pub(in crate::field) fn add_selected(_: &mut [u8], _: &[u8], _: &[u8]) -> bool {
+        false
+    }
 
     #[inline(always)]
     pub(in crate::field) fn mul_add(_: &mut [u8], _: &[u8], _: impl FnOnce() -> [u8; 8]) -> bool {

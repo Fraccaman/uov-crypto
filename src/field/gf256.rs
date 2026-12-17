@@ -1,6 +1,6 @@
 use super::{
-    BinaryField, bit_mask, check_strided, check_triangle, multiples, multiples_of_each,
-    quadratic_form, simd, triangle_by_rows,
+    BinaryField, bit_mask, check_strided, check_triangle, inverses, lookup, multiples,
+    multiples_of_each, quadratic_form, simd, triangle_by_rows,
 };
 
 /// GF(256) = GF(2)\[x\] / (x^8 + x^4 + x^3 + x + 1), the AES field.
@@ -18,14 +18,7 @@ impl BinaryField for Gf256 {
 
     #[inline]
     fn inv(a: u8) -> u8 {
-        // a^254 = a^2 * a^4 * ... * a^128
-        let mut square = a;
-        let mut r = 1;
-        for _ in 0..7 {
-            square = Self::mul(square, square);
-            r = Self::mul(r, square);
-        }
-        r
+        lookup(&Self::INVERSES, a)
     }
 
     #[inline]
@@ -95,6 +88,9 @@ impl BinaryField for Gf256 {
 }
 
 impl Gf256 {
+    /// `x + 1` generates the multiplicative group.
+    const INVERSES: [u8; 256] = inverses(0x11b, 3);
+
     #[inline(always)]
     pub(super) fn mul_add_bitsliced(acc: &mut [u8], a: &[u8], scalar: u8) {
         let m: [u8; 8] = multiples(scalar, Self::double);
