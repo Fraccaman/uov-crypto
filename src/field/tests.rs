@@ -94,6 +94,24 @@ fn mul_add_matches_bitsliced() {
     }
 }
 
+#[test]
+#[should_panic = "assertion failed"]
+fn mul_add_each_rejects_missing_vectors() {
+    Gf256::mul_add_each(&mut [0; 11], 4, &[1; 4], &[1, 2, 3]);
+}
+
+#[test]
+#[should_panic = "assertion failed"]
+fn mul_add_each_rejects_overlapping_vectors() {
+    Gf256::mul_add_each(&mut [0; 12], 3, &[1; 4], &[1, 2, 3]);
+}
+
+#[test]
+#[should_panic = "assertion failed"]
+fn mul_add_each_rejects_zero_strides() {
+    Gf256::mul_add_each(&mut [0; 12], 0, &[], &[1, 2, 3]);
+}
+
 proptest! {
     #[test]
     fn mul_add_is_elementwise(
