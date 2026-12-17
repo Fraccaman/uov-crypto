@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # Includes pre-releases, such as v0.2.0-rc.1.
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+concurrency:
+  group: ${{ github.ref }}-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/rust-checks.yml
+
+  publish:
+    name: Publish to crates.io
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # OIDC authentication with crates.io
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache: false
+      - name: Check that the tag matches the crate version
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match crate version $version"
+            exit 1
+          fi
+      # Build before authenticating, so that no build script can see the token.
+      - name: Build the package
+        run: cargo package --locked --all-features
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

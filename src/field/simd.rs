@@ -1,0 +1,48 @@
+//! Accelerated kernels, or stubs on targets without them.
+//!
+//! Kernels return whether they did the work. If not, `acc` is unchanged and
+//! the caller must use portable code.
+
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+))]
+mod shuffle;
+
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+))]
+pub(super) use self::shuffle::{mul_add, mul_add_many};
+
+#[cfg(not(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+)))]
+pub(super) use self::unsupported::{mul_add, mul_add_many};
+
+/// Scalars whose bit products are computed together.
+const BATCH: usize = 16;
+
+#[cfg(not(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+)))]
+mod unsupported {
+    use super::BATCH;
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add(_: &mut [u8], _: &[u8], _: impl FnOnce() -> [u8; 8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_many(
+        _: &mut [u8],
+        _: &[u8],
+        _: &[u8],
+        _: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+    ) -> bool {
+        false
+    }
+}

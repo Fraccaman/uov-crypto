@@ -1,0 +1,81 @@
+use super::{BinaryField, bit_mask, multiples, multiples_of_each, simd};
+
+/// GF(16) = GF(2)\[x\] / (x^4 + x + 1), two elements per byte.
+#[derive(Clone, Copy, Debug)]
+pub struct Gf16;
+
+impl BinaryField for Gf16 {
+    const BITS: usize = 4;
+
+    #[inline]
+    fn mul(a: u8, b: u8) -> u8 {
+        let m: [u8; 4] = multiples(a, Self::double);
+        (0..4).fold(0, |r, k| r ^ (m[k] & bit_mask(b >> k)))
+    }
+
+    #[inline]
+    fn inv(a: u8) -> u8 {
+        // a^14 = a^2 * a^4 * a^8
+        let a2 = Self::mul(a, a);
+        let a4 = Self::mul(a2, a2);
+        let a8 = Self::mul(a4, a4);
+        Self::mul(Self::mul(a2, a4), a8)
+    }
+
+    #[inline]
+    fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
+        assert_eq!(acc.len(), a.len());
+        let accelerated = acc.len() > Self::BITSLICED_MAX_LEN
+            && simd::mul_add(acc, a, || {
+                let [a, b, c, d] = multiples(scalar, Self::double);
+                [a, b, c, d, a << 4, b << 4, c << 4, d << 4]
+            });
+        if !accelerated {
+            Self::mul_add_bitsliced(acc, a, scalar);
+        }
+    }
+
+    #[inline]
+    fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) {
+        assert_eq!(a.len(), acc.len() * scalars.len());
+        let accelerated = simd::mul_add_many(acc, a, scalars, |scalars| {
+            // Shift for the high nibble, which is a separate element.
+            let mut bits: [_; 8] = multiples_of_each(scalars, Self::double);
+            let (low, high) = bits.split_at_mut(4);
+            for (high, low) in high.iter_mut().zip(low) {
+                for (high, &mut low) in high.iter_mut().zip(low) {
+                    *high = low << 4;
+                }
+            }
+            bits
+        });
+        if !accelerated {
+            for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
+                Self::mul_add_bitsliced(acc, a, scalar);
+            }
+        }
+    }
+}
+
+impl Gf16 {
+    /// Length up to which the bitsliced kernel beats SIMD, measured on an
+    /// Apple M3.
+    const BITSLICED_MAX_LEN: usize = 15;
+
+    #[inline(always)]
+    pub(super) fn mul_add_bitsliced(acc: &mut [u8], a: &[u8], scalar: u8) {
+        let m: [u8; 4] = multiples(scalar, Self::double);
+        for (r, &x) in acc.iter_mut().zip(a) {
+            // Products are at most 0x11 * 0xf, so nibbles never carry.
+            for (k, &mk) in m.iter().enumerate() {
+                *r ^= ((x >> k) & 0x11).wrapping_mul(mk);
+            }
+        }
+    }
+
+    /// Multiplies by `x`.
+    #[inline(always)]
+    fn double(a: u8) -> u8 {
+        ((a << 1) & 0xf) ^ (bit_mask(a >> 3) & 0x3)
+    }
+}

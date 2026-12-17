@@ -1,0 +1,81 @@
+name: Rust Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  # The release workflow runs these checks on version tags.
+  workflow_call:
+
+concurrency:
+  group: ${{ github.ref }}-rust-checks
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  taplo:
+    name: Taplo Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: taplo-cli
+      - name: Install just
+        uses: extractions/setup-just@v4
+      - name: Run Taplo format check
+        run: just taplo-check
+
+  lints:
+    name: ${{ matrix.command.step }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        command:
+          - step: Format
+            cmd: just fmt-check
+            cache_key: fmt
+          - step: Clippy
+            cmd: just clippy
+            cache_key: clippy
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: ${{ matrix.command.cache_key }}
+      - name: Install just
+        uses: extractions/setup-just@v4
+      - name: Run ${{ matrix.command.step }}
+        run: ${{ matrix.command.cmd }}
+
+  tests:
+    name: Tests (${{ matrix.features.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The features select different field arithmetic, so test each set.
+        features:
+          - name: default
+            args: ""
+          - name: all-features
+            args: --all-features
+          - name: no-default-features
+            args: --no-default-features
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: ${{ matrix.features.name }}
+      - name: Install just
+        uses: extractions/setup-just@v4
+      - name: Run tests
+        run: just test ${{ matrix.features.args }}

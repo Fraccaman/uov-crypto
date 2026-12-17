@@ -1,0 +1,66 @@
+use super::{BinaryField, bit_mask, multiples, multiples_of_each, simd};
+
+/// GF(256) = GF(2)\[x\] / (x^8 + x^4 + x^3 + x + 1), the AES field.
+#[derive(Clone, Copy, Debug)]
+pub struct Gf256;
+
+impl BinaryField for Gf256 {
+    const BITS: usize = 8;
+
+    #[inline]
+    fn mul(a: u8, b: u8) -> u8 {
+        let m: [u8; 8] = multiples(a, Self::double);
+        (0..8).fold(0, |r, k| r ^ (m[k] & bit_mask(b >> k)))
+    }
+
+    #[inline]
+    fn inv(a: u8) -> u8 {
+        // a^254 = a^2 * a^4 * ... * a^128
+        let mut square = a;
+        let mut r = 1;
+        for _ in 0..7 {
+            square = Self::mul(square, square);
+            r = Self::mul(r, square);
+        }
+        r
+    }
+
+    #[inline]
+    fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
+        assert_eq!(acc.len(), a.len());
+        if !simd::mul_add(acc, a, || multiples(scalar, Self::double)) {
+            Self::mul_add_bitsliced(acc, a, scalar);
+        }
+    }
+
+    #[inline]
+    fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) {
+        assert_eq!(a.len(), acc.len() * scalars.len());
+        let accelerated = simd::mul_add_many(acc, a, scalars, |scalars| {
+            multiples_of_each(scalars, Self::double)
+        });
+        if !accelerated {
+            for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
+                Self::mul_add_bitsliced(acc, a, scalar);
+            }
+        }
+    }
+}
+
+impl Gf256 {
+    #[inline(always)]
+    pub(super) fn mul_add_bitsliced(acc: &mut [u8], a: &[u8], scalar: u8) {
+        let m: [u8; 8] = multiples(scalar, Self::double);
+        for (r, &x) in acc.iter_mut().zip(a) {
+            for (k, &mk) in m.iter().enumerate() {
+                *r ^= mk & bit_mask(x >> k);
+            }
+        }
+    }
+
+    /// Multiplies by `x`.
+    #[inline(always)]
+    fn double(a: u8) -> u8 {
+        (a << 1) ^ (bit_mask(a >> 7) & 0x1b)
+    }
+}

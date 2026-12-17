@@ -1,0 +1,63 @@
+[package]
+name = "uov-crypto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Generic, modular Unbalanced Oil and Vinegar (UOV) signatures, compatible with the NIST round-3 submission"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Fraccaman/uov-crypto"
+readme = "README.md"
+keywords = ["uov", "signature", "post-quantum", "multivariate", "crypto"]
+categories = ["cryptography", "no-std"]
+include = [
+  "/src",
+  "/tests",
+  "/benches",
+  "/examples",
+  "/README.md",
+  "/LICENSE-*",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+# Criterion options such as `cargo bench -- --quick` break the default harness.
+[lib]
+bench = false
+
+[features]
+default = ["simd", "std"]
+# SIMD field arithmetic for instruction sets enabled at compile time.
+simd = ["dep:fearless_simd", "fearless_simd/libm"]
+# With `simd`, run-time detection of instruction sets.
+std = ["fearless_simd?/std"]
+# Multithreaded expansion of large keys.
+parallel = ["std", "dep:rayon"]
+
+[dependencies]
+aes = { version = "0.9", default-features = false }
+ctr = { version = "0.10", default-features = false }
+fearless_simd = { version = "1.3", default-features = false, optional = true }
+rayon = { version = "1.11", optional = true }
+shake = { version = "0.1", default-features = false, features = ["zeroize"] }
+signature = { version = "3", default-features = false, features = [
+  "alloc",
+  "rand_core",
+] }
+# 1.9.2 introduced bulk wiping of slices.
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# A fork of Criterion that CodSpeed can also measure, in CI.
+criterion = { package = "codspeed-criterion-compat", version = "6.1" }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+proptest = "1"
+sha2 = "0.11"
+
+[[bench]]
+name = "uov"
+harness = false
+
+# The known-answer tests hash gigabytes of key material.
+[profile.test]
+opt-level = 3
