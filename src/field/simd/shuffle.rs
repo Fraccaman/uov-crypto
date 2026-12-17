@@ -7,14 +7,14 @@
 use fearless_simd::{Level, Simd, SimdBase, SimdInt, u8x16};
 
 use super::BATCH;
-use crate::field::bit_mask;
+use crate::{field::bit_mask, secret::SecretBytes};
 
 /// Bytes in a shuffle table and in the narrowest vector.
 const BLOCK: usize = 16;
 
-/// Scalars accumulated per pass over `acc`, limited by the registers for their
-/// tables.
-const GROUP: usize = 4;
+/// Vectors of an accumulator that are summed in registers at a time, limited by
+/// the 16 registers of AVX2.
+const SUMS: usize = 6;
 
 /// Scalars that one vector is multiplied by per pass, limited likewise. NEON
 /// has twice the registers of AVX2.
@@ -130,6 +130,20 @@ pub(in crate::field) fn mul_add_many(
     bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
 ) -> bool {
     with_constant_time_shuffle!(|simd| run_many(simd, acc, a, scalars, bits))
+}
+
+/// Adds to each vector in `accs` the sum of products of a row of the upper
+/// triangular matrix `a` with `scalars`. `bits` is as for [`mul_add_many`].
+///
+/// Returns `false` under the same conditions as [`mul_add`].
+#[inline(always)]
+pub(in crate::field) fn mul_add_triangle(
+    accs: &mut [u8],
+    a: &[u8],
+    scalars: &[u8],
+    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+) -> bool {
+    with_constant_time_shuffle!(|simd| run_triangle(simd, accs, a, scalars, bits))
 }
 
 /// Adds to each vector in `accs`, `stride` bytes apart, the product of `a` with
@@ -294,6 +308,27 @@ fn widen<S: Simd, const G: usize>(
     wide
 }
 
+/// The nibble products of a scalar, as the bytes of the results of [`tables`].
+type Table = [[u8; BLOCK]; 2];
+
+/// Stores the tables of up to [`BATCH`] scalars.
+#[inline(always)]
+fn store_tables<S: Simd>(
+    simd: S,
+    out: &mut [Table],
+    scalars: &[u8],
+    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+) {
+    let mut batch = [0; BATCH];
+    batch[..scalars.len()].copy_from_slice(scalars);
+    let bits = bits(batch);
+    for (i, [lo, hi]) in out[..scalars.len()].iter_mut().enumerate() {
+        let [table] = tables::<S, 1>(simd, &bits, i);
+        table.0.store_slice(lo);
+        table.1.store_slice(hi);
+    }
+}
+
 #[inline(always)]
 fn run_many<S: Simd>(
     simd: S,
@@ -309,97 +344,155 @@ fn run_many<S: Simd>(
     simd.vectorize(
         #[inline(always)]
         || {
+            // More vectors at a time are hardly faster, and need more cache.
+            let mut tables = [[[0; BLOCK]; 2]; BATCH];
             for (a, scalars) in a.chunks(BATCH * len).zip(scalars.chunks(BATCH)) {
-                let mut batch = [0; BATCH];
-                batch[..scalars.len()].copy_from_slice(scalars);
-                let bits = bits(batch);
-
-                let mut groups = a.chunks_exact(GROUP * len);
-                let mut i = 0;
-                for a in &mut groups {
-                    kernel_many::<S, GROUP>(simd, acc, a, &bits, i);
-                    i += GROUP;
-                }
-                for a in groups.remainder().chunks_exact(len) {
-                    kernel_many::<S, 1>(simd, acc, a, &bits, i);
-                    i += 1;
-                }
+                store_tables(simd, &mut tables, scalars, &bits);
+                kernel_many(simd, acc, a, &tables[..scalars.len()]);
             }
         },
     );
 }
 
-/// Adds the products of the blocks at byte `at` of each vector.
 #[inline(always)]
-fn accumulate<S: Simd, A: AsRef<[u8]>, const G: usize>(
+fn run_triangle<S: Simd>(
     simd: S,
-    mut acc: u8x16<S>,
-    a: &[A; G],
-    at: usize,
-    tables: [(u8x16<S>, u8x16<S>); G],
-) -> u8x16<S> {
-    for (a, (lo, hi)) in a.iter().zip(tables) {
-        acc ^= product(u8x16::from_slice(simd, &a.as_ref()[at..][..BLOCK]), lo, hi);
+    accs: &mut [u8],
+    a: &[u8],
+    scalars: &[u8],
+    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+) {
+    if accs.is_empty() {
+        return;
     }
-    acc
+    let len = accs.len() / scalars.len();
+    let mut tables = SecretBytes::zeros(scalars.len() * size_of::<Table>());
+    let (tables, _) = tables.as_chunks_mut().0.as_chunks_mut();
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            for (tables, scalars) in tables.chunks_mut(BATCH).zip(scalars.chunks(BATCH)) {
+                store_tables(simd, tables, scalars, &bits);
+            }
+        },
+    );
+    kernel_triangle(simd, accs, len, a, tables);
 }
 
-/// Accumulates `G` vectors, whose scalars start at index `first` of `bits`.
+/// [`kernel_many`] for each vector of `len` bytes in `accs`, with a row of the
+/// triangle `a`.
 #[inline(always)]
-fn kernel_many<S: Simd, const G: usize>(
+fn kernel_triangle<S: Simd>(simd: S, accs: &mut [u8], len: usize, mut a: &[u8], tables: &[Table]) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            for (i, acc) in accs.chunks_exact_mut(len).enumerate() {
+                let tables = &tables[i..];
+                let (row, rest) = a.split_at(tables.len() * len);
+                sum_rows(simd, acc, row, tables);
+                a = rest;
+            }
+        },
+    );
+}
+
+/// [`sum_rows`], compiled once for all fields.
+#[inline(always)]
+fn kernel_many<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], tables: &[Table]) {
+    simd.vectorize(
+        #[inline(always)]
+        || sum_rows(simd, acc, a, tables),
+    );
+}
+
+/// Adds to `acc` the product of each vector in `a` with its scalar.
+#[inline(always)]
+fn sum_rows<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], tables: &[Table]) {
+    let len = acc.len();
+    if len >= S::u8s::LEN {
+        sum_vectors::<S, S::u8s>(simd, acc, a, tables);
+    } else if len >= BLOCK {
+        sum_vectors::<S, u8x16<S>>(simd, acc, a, tables);
+    } else {
+        let mut r = [0; BLOCK];
+        r[..len].copy_from_slice(acc);
+        for (a, [lo, hi]) in a.chunks_exact(len).zip(tables) {
+            let mut x = [0; BLOCK];
+            x[..len].copy_from_slice(a);
+            let [lo, hi] = [lo, hi].map(|t| u8x16::from_slice(simd, t));
+            step(simd, &mut r, &x, lo, hi);
+        }
+        acc.copy_from_slice(&r[..len]);
+    }
+}
+
+/// [`sum_rows`] for an `acc` of at least one vector `V`.
+#[inline(always)]
+fn sum_vectors<S: Simd, V>(simd: S, acc: &mut [u8], a: &[u8], tables: &[Table])
+where
+    V: SimdInt<S, Element = u8, ByteVector = V, Block = u8x16<S>>,
+{
+    let len = acc.len();
+    let mut at = 0;
+    while len - at > SUMS * V::LEN {
+        // Leave at least one vector.
+        if len - at >= (SUMS + 1) * V::LEN {
+            sum_columns::<S, V, SUMS>(simd, acc, a, at, SUMS * V::LEN, tables);
+            at += SUMS * V::LEN;
+        } else {
+            sum_columns::<S, V, { SUMS - 1 }>(simd, acc, a, at, (SUMS - 1) * V::LEN, tables);
+            at += (SUMS - 1) * V::LEN;
+        }
+    }
+    let rest = len - at;
+    match rest.div_ceil(V::LEN) {
+        1 => sum_columns::<S, V, 1>(simd, acc, a, at, rest, tables),
+        2 => sum_columns::<S, V, 2>(simd, acc, a, at, rest, tables),
+        3 => sum_columns::<S, V, 3>(simd, acc, a, at, rest, tables),
+        4 => sum_columns::<S, V, 4>(simd, acc, a, at, rest, tables),
+        5 => sum_columns::<S, V, 5>(simd, acc, a, at, rest, tables),
+        _ => sum_columns::<S, V, SUMS>(simd, acc, a, at, rest, tables),
+    }
+}
+
+/// [`sum_rows`] for the `width` bytes from `at` on, which `W` vectors just
+/// cover. The last two overlap if `width` is not a multiple of theirs.
+#[inline(always)]
+fn sum_columns<S: Simd, V, const W: usize>(
     simd: S,
     acc: &mut [u8],
     a: &[u8],
-    bits: &[[u8; BATCH]; 8],
-    first: usize,
-) {
+    at: usize,
+    width: usize,
+    tables: &[Table],
+) where
+    V: SimdInt<S, Element = u8, ByteVector = V, Block = u8x16<S>>,
+{
     let len = acc.len();
-    let a: [&[u8]; G] = core::array::from_fn(|g| &a[g * len..][..len]);
-    let tables = tables::<S, G>(simd, bits, first);
+    let acc = &mut acc[at..][..width];
+    let start = |w| {
+        if w + 1 < W {
+            w * V::LEN
+        } else {
+            width - V::LEN
+        }
+    };
 
-    let width = S::u8s::LEN;
-    let mut at = 0;
-    if width > BLOCK {
-        let wide = widen(simd, tables);
-        while at + width <= len {
-            let acc = &mut acc[at..][..width];
-            let mut r = S::u8s::from_slice(simd, acc);
-            for (a, (lo, hi)) in a.iter().zip(wide) {
-                r ^= product(S::u8s::from_slice(simd, &a[at..][..width]), lo, hi);
-            }
-            r.store_slice(acc);
-            at += width;
+    let mut sums = [V::splat(simd, 0); W];
+    for (w, sum) in sums.iter_mut().enumerate() {
+        *sum = V::from_slice(simd, &acc[start(w)..][..V::LEN]);
+    }
+    for (a, [lo, hi]) in a.chunks_exact(len).zip(tables) {
+        let a = &a[at..][..width];
+        let lo = V::block_splat(u8x16::from_slice(simd, lo));
+        let hi = V::block_splat(u8x16::from_slice(simd, hi));
+        for (w, sum) in sums.iter_mut().enumerate() {
+            *sum ^= product(V::from_slice(simd, &a[start(w)..][..V::LEN]), lo, hi);
         }
     }
-    while at + BLOCK <= len {
-        let acc = &mut acc[at..][..BLOCK];
-        let r = u8x16::from_slice(simd, acc);
-        accumulate(simd, r, &a, at, tables).store_slice(acc);
-        at += BLOCK;
-    }
-
-    let rest = len - at;
-    if rest == 0 {
-        return;
-    }
-    if len >= BLOCK {
-        // Redo the last block, masking out the bytes already done.
-        let start = len - BLOCK;
-        let zero = u8x16::splat(simd, 0);
-        let x = accumulate(simd, zero, &a, start, tables);
-        let mask = u8x16::from_slice(simd, &TAIL_MASK[rest..][..BLOCK]);
-        let acc = &mut acc[start..][..BLOCK];
-        (u8x16::from_slice(simd, acc) ^ (x & mask)).store_slice(acc);
-    } else {
-        let mut r = [0; BLOCK];
-        r[..rest].copy_from_slice(acc);
-        let padded: [[u8; BLOCK]; G] = core::array::from_fn(|g| {
-            let mut x = [0; BLOCK];
-            x[..rest].copy_from_slice(a[g]);
-            x
-        });
-        accumulate(simd, u8x16::from_slice(simd, &r), &padded, 0, tables).store_slice(&mut r);
-        acc.copy_from_slice(&r[..rest]);
+    // Where vectors overlap, they have the same sums.
+    for (w, sum) in sums.iter().enumerate() {
+        sum.store_slice(&mut acc[start(w)..][..V::LEN]);
     }
 }
 
@@ -513,8 +606,7 @@ mod proofs {
         assert_eq!(after[i], before[i] ^ reference(bits, a[i]));
     }
 
-    /// The products that [`kernel_many`] and [`kernel_each`] compute, for any
-    /// scalars.
+    /// The products that [`kernel_each`] computes, for any scalars.
     #[kani::proof]
     #[kani::unwind(17)]
     fn lookup_in_tables_multiplies() {
@@ -529,6 +621,26 @@ mod proofs {
 
         let i = any_below(BLOCK);
         assert_eq!(got[i], reference(bits.map(|m| m[FIRST + g]), x[i]));
+    }
+
+    /// The products that [`kernel_many`] and [`kernel_triangle`] compute, for
+    /// any scalars. There are fewer than fit in a batch.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn lookup_in_stored_tables_multiplies() {
+        let bits: [[u8; BATCH]; 8] = kani::any();
+        let x: [u8; BLOCK] = kani::any();
+
+        let simd = Fallback::new();
+        let mut stored = [[[0; BLOCK]; 2]; BATCH];
+        store_tables(simd, &mut stored, &[0; G], |_| bits);
+        let g = any_below(G);
+        let [lo, hi] = stored[g].map(|t| u8x16::from_slice(simd, &t));
+        let mut got = [0; BLOCK];
+        product(u8x16::from_slice(simd, &x), lo, hi).store_slice(&mut got);
+
+        let i = any_below(BLOCK);
+        assert_eq!(got[i], reference(bits.map(|m| m[g]), x[i]));
     }
 
     // Symbolic execution of several table lookups takes too long. The kernels
@@ -562,18 +674,47 @@ mod proofs {
         (x & 0xf & bits[0][FIRST + g]) ^ ((x >> 4) & bits[4][FIRST + g])
     }
 
+    /// [`simple_tables`] as stored, with the two bytes that make up each.
+    fn any_simple_stored_tables<const N: usize>() -> ([Table; N], [[u8; 2]; N]) {
+        let bytes: [[u8; 2]; N] = kani::any();
+        (bytes.map(|pair| pair.map(|x| [x; BLOCK])), bytes)
+    }
+
+    /// The product of `x` with a scalar from [`any_simple_stored_tables`].
+    fn simple_stored_product([lo, hi]: [u8; 2], x: u8) -> u8 {
+        (x & 0xf & lo) ^ ((x >> 4) & hi)
+    }
+
     /// Checks [`kernel_many`] for vectors of `LEN` bytes.
     fn check_kernel_many<const LEN: usize>() {
         let before: [u8; LEN] = kani::any();
         let a: [[u8; LEN]; G] = kani::any();
-        let bits: [[u8; BATCH]; 8] = kani::any();
+        let (tables, scalars) = any_simple_stored_tables::<G>();
 
         let mut after = before;
-        kernel_many::<_, G>(Fallback::new(), &mut after, a.as_flattened(), &bits, FIRST);
+        kernel_many(Fallback::new(), &mut after, a.as_flattened(), &tables);
 
         let i = any_below(LEN);
-        let want = (0..G).fold(before[i], |r, g| r ^ simple_product(&bits, g, a[g][i]));
+        let want = (0..G).fold(before[i], |r, g| {
+            r ^ simple_stored_product(scalars[g], a[g][i])
+        });
         assert_eq!(after[i], want);
+    }
+
+    /// Checks [`kernel_triangle`] for two rows of vectors of `LEN` bytes.
+    fn check_kernel_triangle<const LEN: usize>() {
+        let before: [[u8; LEN]; 2] = kani::any();
+        let a: [[u8; LEN]; 3] = kani::any();
+        let (tables, scalars) = any_simple_stored_tables::<2>();
+
+        let mut after = before;
+        let accs = after.as_flattened_mut();
+        kernel_triangle(Fallback::new(), accs, LEN, a.as_flattened(), &tables);
+
+        let i = any_below(LEN);
+        let product = |g: usize, entry: usize| simple_stored_product(scalars[g], a[entry][i]);
+        assert_eq!(after[0][i], before[0][i] ^ product(0, 0) ^ product(1, 1));
+        assert_eq!(after[1][i], before[1][i] ^ product(1, 2));
     }
 
     /// Checks [`kernel_each`] for vectors of `LEN` bytes. Bytes around the
@@ -625,10 +766,16 @@ mod proofs {
 
                 #[kani::proof]
                 #[kani::unwind(21)]
-                #[kani::stub(tables, simple_tables)]
                 #[kani::stub(lookup, simple_lookup)]
                 fn kernel_many_is_bytewise() {
                     check_kernel_many::<$len>();
+                }
+
+                #[kani::proof]
+                #[kani::unwind(21)]
+                #[kani::stub(lookup, simple_lookup)]
+                fn kernel_triangle_is_bytewise() {
+                    check_kernel_triangle::<$len>();
                 }
             }
         )*};
@@ -638,6 +785,14 @@ mod proofs {
         short: 3;
         block: 16;
         block_and_tail: 19;
+    }
+
+    /// Two passes over the accumulator, the second with overlapping vectors.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    #[kani::stub(lookup, simple_lookup)]
+    fn kernel_many_is_bytewise_in_passes() {
+        check_kernel_many::<{ SUMS * BLOCK + 3 }>();
     }
 
     /// Proofs for a given result of [`unaligned_head`]. Kani does not resolve

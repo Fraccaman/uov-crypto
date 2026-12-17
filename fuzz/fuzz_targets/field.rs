@@ -69,9 +69,11 @@ fn check<F: BinaryField>(input: &Input<'_>) {
     let scalars = &scalars[..count];
     axioms::<F>(scalars);
 
-    // Room for a vector per scalar and one more, and for two rows.
+    // Room for a vector per scalar and one more, and for two rows; the
+    // vectors also hold a triangle of rows.
     let room = ((count + 1) * stride).max(2 * len);
-    let data = stretch(input.data, offset + room);
+    let triangle = (count + 1) * (count + 2) / 2 * stride;
+    let data = stretch(input.data, offset + room.max(triangle));
     let a = &data[offset..];
     let acc = stretch(&data[data.len() / 2..], acc_offset + room);
     let offset = acc_offset;
@@ -110,6 +112,31 @@ fn check<F: BinaryField>(input: &Input<'_>) {
     } else {
         assert_eq!(got, acc, "mul_add_rows");
     }
+
+    // A row of an upper triangular matrix for each accumulator.
+    let mut got = acc.clone();
+    let accs = &mut got[offset..][..count * len];
+    F::mul_add_triangle(accs, &a[..count * (count + 1) / 2 * len], scalars);
+    let mut want = acc.clone();
+    let mut entries = a.chunks_exact(len.max(1));
+    for i in 0..count {
+        for &scalar in &scalars[i..] {
+            let acc = &mut want[offset + i * len..][..len];
+            reference::<F>(acc, entries.next().unwrap(), scalar);
+        }
+    }
+    assert_eq!(got, want, "mul_add_triangle");
+
+    // The quadratic form of the same matrix.
+    let mut got = acc.clone();
+    let a_x = &want[offset..][..count * len];
+    let a_x: Vec<u8> = a_x.iter().zip(&acc[offset..]).map(|(x, y)| x ^ y).collect();
+    F::mul_add_quadratic_form(&mut got[..len], &a[..count * (count + 1) / 2 * len], scalars);
+    let mut want = acc.clone();
+    for (i, &scalar) in scalars.iter().enumerate() {
+        reference::<F>(&mut want[..len], &a_x[i * len..][..len], scalar);
+    }
+    assert_eq!(got, want, "mul_add_quadratic_form");
 
     if let Some(&scalar) = scalars.first() {
         let mut got = acc.clone();

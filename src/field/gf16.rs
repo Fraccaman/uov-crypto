@@ -1,4 +1,7 @@
-use super::{BinaryField, bit_mask, check_strided, multiples, multiples_of_each, simd};
+use super::{
+    BinaryField, bit_mask, check_strided, check_triangle, multiples, multiples_of_each,
+    quadratic_form, simd, triangle_by_rows,
+};
 
 /// GF(16) = GF(2)\[x\] / (x^4 + x + 1), two elements per byte.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +47,21 @@ impl BinaryField for Gf16 {
                 Self::mul_add_bitsliced(acc, a, scalar);
             }
         }
+    }
+
+    #[inline]
+    fn mul_add_triangle(accs: &mut [u8], a: &[u8], scalars: &[u8]) {
+        check_triangle(accs.len(), a, scalars);
+        if !simd::mul_add_triangle(accs, a, scalars, Self::bit_products) {
+            triangle_by_rows::<Self>(accs, a, scalars);
+        }
+    }
+
+    #[inline]
+    fn mul_add_quadratic_form(acc: &mut [u8], a: &[u8], x: &[u8]) {
+        quadratic_form::<Self>(acc, a, x, |a_x| {
+            simd::mul_add_triangle(a_x, a, x, Self::bit_products)
+        });
     }
 
     #[inline]

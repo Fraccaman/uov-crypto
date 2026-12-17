@@ -28,6 +28,13 @@ pub(crate) fn vinegar_p1<P: Params>(p1: &[u8], v: &[u8]) -> SecretBytes {
     out
 }
 
+/// Computes the m-vector `v^T * P1 * v` for an unpacked `v`.
+pub(crate) fn vinegar_p1_vinegar<P: Params>(p1: &[u8], v: &[u8]) -> SecretBytes {
+    let mut out = SecretBytes::zeros(P::M_BYTES);
+    P::Field::mul_add_quadratic_form(&mut out, p1, v);
+    out
+}
+
 /// Computes `v^T * S` as `M` packed columns.
 pub(crate) fn vinegar_s<P: Params>(s: &[u8], v: &[u8]) -> SecretBytes {
     let mut out = SecretBytes::zeros(P::M * P::M_BYTES);
@@ -47,12 +54,7 @@ pub(crate) fn vinegar_s_implicit<P: Params>(
     let mb = P::M_BYTES;
     // v^T * (P1 + P1^T)
     let mut product = SecretBytes::copy_of(v_p1);
-    for (entry, (j, row)) in product
-        .chunks_exact_mut(mb)
-        .zip(triangle_rows(p1, P::V, mb).enumerate())
-    {
-        P::Field::mul_add_many(entry, row, &v[j..]);
-    }
+    P::Field::mul_add_triangle(&mut product, p1, v);
 
     let mut out = vinegar_s::<P>(p2, v);
     let mut o_col = SecretBytes::zeros(P::V);

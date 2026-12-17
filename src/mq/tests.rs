@@ -141,6 +141,7 @@ fn check_trapdoor<P: Params>(seed: &[u8]) {
     let v_p1 = vinegar_p1::<P>(&key.p1, &key.v);
     let linear = vinegar_s::<P>(&s, &key.v);
     let mut want = dot::<P>(&v_p1, &key.v);
+    assert_eq!(vinegar_p1_vinegar::<P>(&key.p1, &key.v), want);
     for (col, &xi) in linear.chunks_exact(P::M_BYTES).zip(&key.x) {
         P::Field::mul_add(&mut want, col, xi);
     }

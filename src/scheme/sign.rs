@@ -14,13 +14,12 @@ use crate::{
 
 /// Signs a message given in parts.
 ///
-/// `linear_part` maps the unpacked vinegar vector `v` and `v^T * P1` to `v^T *
-/// S`, as packed columns.
+/// `system` maps the unpacked vinegar vector `v` to `v^T * S`, as packed
+/// columns, and `v^T * P1 * v`.
 fn sign<P: Params, R: TryCryptoRng + ?Sized>(
     seed: &[u8],
     o: &[u8],
-    p1: &[u8],
-    linear_part: impl Fn(&[u8], &[u8]) -> SecretBytes,
+    system: impl Fn(&[u8]) -> (SecretBytes, SecretBytes),
     rng: &mut R,
     msg: &[&[u8]],
 ) -> Result<Signature<P>, Error> {
@@ -41,13 +40,12 @@ fn sign<P: Params, R: TryCryptoRng + ?Sized>(
             .read(&mut packed_v);
         let v = field::unpack::<P::Field>(&packed_v, P::V);
 
-        let v_p1 = mq::vinegar_p1::<P>(p1, &v);
-        let mut rhs = mq::dot::<P>(&v_p1, &v);
+        let (linear, mut rhs) = system(&v);
         field::add(&mut rhs, &target);
 
         // Rejection reveals only that the discarded vinegar vector gave a
         // singular system.
-        if let Some(x) = linalg::solve::<P::Field>(&linear_part(&v, &v_p1), &rhs, P::M) {
+        if let Some(x) = linalg::solve::<P::Field>(&linear, &rhs, P::M) {
             return Ok(assemble(&packed_v, o, &x, &salt));
         }
     }
@@ -64,8 +62,12 @@ fn sign_implicit<P: Params, R: TryCryptoRng + ?Sized>(
     msg: &[&[u8]],
 ) -> Result<Signature<P>, Error> {
     let o_rows = mq::unpack_o::<P>(o);
-    let linear_part = |v: &[u8], v_p1: &[u8]| mq::vinegar_s_implicit::<P>(p1, p2, &o_rows, v, v_p1);
-    sign(seed, o, p1, linear_part, rng, msg)
+    let system = |v: &[u8]| {
+        let v_p1 = mq::vinegar_p1::<P>(p1, v);
+        let linear = mq::vinegar_s_implicit::<P>(p1, p2, &o_rows, v, &v_p1);
+        (linear, mq::dot::<P>(&v_p1, v))
+    };
+    sign(seed, o, system, rng, msg)
 }
 
 /// Encodes the signature `(v + O * x, x)` and salt, for an unpacked `x`.
@@ -86,8 +88,11 @@ impl<P: Params> RandomizedMultipartSigner<Signature<P>> for ExpandedSigningKey<P
         rng: &mut R,
         msg: &[&[u8]],
     ) -> Result<Signature<P>, Error> {
-        let linear_part = |v: &[u8], _: &[u8]| mq::vinegar_s::<P>(&self.s, v);
-        sign(&self.seed, &self.o, &self.p1, linear_part, rng, msg)
+        let system = |v: &[u8]| {
+            let linear = mq::vinegar_s::<P>(&self.s, v);
+            (linear, mq::vinegar_p1_vinegar::<P>(&self.p1, v))
+        };
+        sign(&self.seed, &self.o, system, rng, msg)
     }
 }
 
