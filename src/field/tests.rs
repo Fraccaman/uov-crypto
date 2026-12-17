@@ -66,6 +66,34 @@ fn check_mul_add_each<F: BinaryField>(
     assert_eq!(got, want);
 }
 
+/// Checks rows of `counts` vectors, if rows are accelerated for `len`.
+fn check_mul_add_rows<F: BinaryField>(
+    accs: &[u8],
+    len: usize,
+    mut data: &[u8],
+    counts: &[usize],
+    scalars: &[u8],
+) {
+    let rows: Vec<&[u8]> = counts
+        .iter()
+        .map(|count| data.split_off(..count * len).unwrap())
+        .collect();
+    let mut got = accs.to_vec();
+    let mut want = accs.to_vec();
+    let accelerated = F::mul_add_rows(&mut got, len, rows.iter().copied(), scalars);
+    let supported = cfg!(all(feature = "simd", target_arch = "aarch64"));
+    assert!(accelerated || !supported || !(16..=128).contains(&len));
+    if accelerated {
+        for (acc, row) in want.chunks_exact_mut(len).zip(rows) {
+            let scalars = &scalars[scalars.len() - row.len() / len..];
+            for (a, &scalar) in row.chunks_exact(len).zip(scalars) {
+                F::mul_add(acc, a, scalar);
+            }
+        }
+    }
+    assert_eq!(got, want);
+}
+
 #[test]
 fn gf16_matches_schoolbook() {
     check_exhaustively::<Gf16>(0b1_0011);
@@ -91,6 +119,27 @@ fn mul_add_matches_bitsliced() {
             Gf16::mul_add_bitsliced(&mut want[..len], &a[..len], scalar & 0xf);
             assert_eq!(got, want);
         }
+    }
+}
+
+/// Covers every scalar, and lengths around every vector boundary.
+#[test]
+fn mul_add_rows_is_repeated_mul_add() {
+    const ROWS: [usize; 4] = [5, 0, 3, 1];
+    let data: Vec<u8> = (0..9 * 140).map(|i| (i * 167 + i / 256) as u8).collect();
+    for len in 0..=140 {
+        let accs = &data[7..][..ROWS.len() * len];
+        for x in (0..=u8::MAX).step_by(5) {
+            let scalars: [u8; 5] = core::array::from_fn(|i| x.wrapping_add(i as u8));
+            check_mul_add_rows::<Gf256>(accs, len, &data, &ROWS, &scalars);
+            let scalars = scalars.map(|x| x & 0xf);
+            check_mul_add_rows::<Gf16>(accs, len, &data, &ROWS, &scalars);
+        }
+        // More scalars than are prepared at once.
+        let scalars: [u8; 20] = core::array::from_fn(|i| (i * 13) as u8 & 0xf);
+        let row = &data[..9 * len];
+        check_mul_add_rows::<Gf256>(&accs[..len], len, row, &[9], &scalars);
+        check_mul_add_rows::<Gf16>(&accs[..len], len, row, &[9], &scalars);
     }
 }
 

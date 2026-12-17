@@ -55,6 +55,16 @@ impl BinaryField for Gf16 {
             }
         }
     }
+
+    #[inline]
+    fn mul_add_rows<'a>(
+        accs: &mut [u8],
+        len: usize,
+        rows: impl Iterator<Item = &'a [u8]>,
+        scalars: &[u8],
+    ) -> bool {
+        simd::mul_add_rows(accs, len, rows, scalars, Self::bit_products)
+    }
 }
 
 impl Gf16 {

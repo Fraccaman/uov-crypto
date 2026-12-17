@@ -94,6 +94,23 @@ fn check<F: BinaryField>(input: &Input<'_>) {
     }
     assert_eq!(got, want, "mul_add_each");
 
+    // Rows of different lengths, if the kernel supports `len`.
+    let counts = [count, count / 2];
+    let rows = || counts.iter().map(|&count| &a[..count * len]);
+    let mut got = acc.clone();
+    if F::mul_add_rows(&mut got[offset..][..2 * len], len, rows(), scalars) {
+        let mut want = acc.clone();
+        for (i, row) in rows().enumerate() {
+            let scalars = &scalars[count - counts[i]..];
+            for (a, &scalar) in row.chunks_exact(len).zip(scalars) {
+                reference::<F>(&mut want[offset + i * len..][..len], a, scalar);
+            }
+        }
+        assert_eq!(got, want, "mul_add_rows");
+    } else {
+        assert_eq!(got, acc, "mul_add_rows");
+    }
+
     if let Some(&scalar) = scalars.first() {
         let mut got = acc.clone();
         F::mul_add(&mut got[offset..][..len], &a[..len], scalar);

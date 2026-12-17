@@ -73,6 +73,36 @@ pub trait BinaryField: 'static {
             Self::mul_add(&mut acc[..a.len()], a, scalar);
         }
     }
+
+    /// Adds to the `i`-th packed vector of `len` bytes in `accs` the product of
+    /// the `i`-th row with the scalars, if that is fast, and returns whether it
+    /// did. If not, `accs` is unchanged.
+    ///
+    /// A row concatenates packed vectors of `len` bytes, one for each of the
+    /// last scalars. Rows may differ in length, so a row of `k` vectors adds
+    /// `scalars[n - k] * row[0] + ... + scalars[n - 1] * row[k - 1]`, where `n`
+    /// is the number of scalars.
+    ///
+    /// Verification uses this, and sorts coefficients by monomial instead if it
+    /// returns `false`, as it does by default. Override it if work on the
+    /// scalars can be shared between rows.
+    ///
+    /// Unlike for other methods, scalars are public.
+    ///
+    /// # Panics
+    ///
+    /// Implementations may panic if there are not as many rows as vectors in
+    /// `accs`, or if a row has more vectors than there are scalars.
+    #[inline]
+    fn mul_add_rows<'a>(
+        accs: &mut [u8],
+        len: usize,
+        rows: impl Iterator<Item = &'a [u8]>,
+        scalars: &[u8],
+    ) -> bool {
+        let _ = (accs, len, rows, scalars);
+        false
+    }
 }
 
 /// Checks the arguments of [`BinaryField::mul_add_each`].
