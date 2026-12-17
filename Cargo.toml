@@ -58,11 +58,18 @@ fearless_simd = { version = "1.3", default-features = false, optional = true, fe
 ] }
 
 [dev-dependencies]
+getrandom = { version = "0.4", features = ["sys_rng"] }
+# Without `fork` and `timeout`, which do not build for WebAssembly.
+proptest = { version = "1", default-features = false, features = [
+  "std",
+  "bit-set",
+] }
+sha2 = "0.11"
+
+# Criterion does not build for WebAssembly, where the tests also run.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 # A fork of Criterion that CodSpeed can also measure, in CI.
 criterion = { package = "codspeed-criterion-compat", version = "6.1" }
-getrandom = { version = "0.4", features = ["sys_rng"] }
-proptest = "1"
-sha2 = "0.11"
 
 [lints.rust]
 # Set by the Kani model checker.

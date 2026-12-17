@@ -24,6 +24,16 @@ clippy:
 test *args:
     cargo test --locked {{ args }}
 
+# Build the library for WebAssembly, with every feature and with none.
+wasm-check:
+    cargo build --locked --target wasm32-unknown-unknown
+    cargo build --locked --target wasm32-unknown-unknown --all-features
+    cargo build --locked --target wasm32-unknown-unknown --no-default-features
+
+# Run the tests on WebAssembly (needs `wasmtime`); extra arguments go to cargo.
+wasm-test *args:
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime --dir=." cargo test --locked --target wasm32-wasip1 {{ args }}
+
 # Prebuilt `cargo-fuzz` defaults to musl, which sanitizers do not support.
 # Fuzz one target for some seconds (needs nightly and `cargo-fuzz`).
 fuzz target seconds="60":
