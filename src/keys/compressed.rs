@@ -17,6 +17,8 @@
 
 mod keygen;
 mod p3_encoding;
+#[cfg(test)]
+mod tests;
 
 use alloc::{boxed::Box, vec};
 use core::{fmt, marker::PhantomData};

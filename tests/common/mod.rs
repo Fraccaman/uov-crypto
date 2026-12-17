@@ -3,7 +3,7 @@
 use uov_crypto::{
     Params,
     expander::XofExpander,
-    field::{BinaryField, Gf16},
+    field::{BinaryField, Gf16, Gf256},
     shake::{Shake128, Shake256},
 };
 
@@ -34,8 +34,7 @@ impl BinaryField for Gf4 {
 
 macro_rules! toy_params {
     ($name:ident, $field:ty, $n:literal, $m:literal) => {
-        /// Insecure toy parameters. `V` spans three rows of `P3`, so that
-        /// several columns are underdetermined in compressed key generation.
+        /// Insecure toy parameters.
         #[derive(Clone, Copy, Debug)]
         pub struct $name;
 
@@ -52,5 +51,10 @@ macro_rules! toy_params {
     };
 }
 
+// `V` spans three rows of `P3`, so that several columns are underdetermined in
+// compressed key generation.
 toy_params!(ToyGf4, Gf4, 28, 8);
 toy_params!(ToyGf16, Gf16, 26, 8);
+toy_params!(ToyGf256, Gf256, 28, 8);
+// `V` exceeds `M^2`, so that every column is underdetermined.
+toy_params!(ToyWide, Gf256, 12, 2);

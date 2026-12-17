@@ -1,0 +1,46 @@
+name: Fuzz
+
+on:
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.ref }}-fuzz
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - field
+          - round_trip
+          - malformed
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install nightly Rust
+        run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Install just
+        uses: extractions/setup-just@v4
+      # Short on pull requests, longer every week.
+      - name: Fuzz
+        run: just fuzz ${{ matrix.target }} ${{ github.event_name == 'pull_request' && '60' || '1200' }}
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts

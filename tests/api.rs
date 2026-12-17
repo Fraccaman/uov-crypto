@@ -2,11 +2,14 @@
 
 mod common;
 
-use common::{ToyGf4, ToyGf16};
+use std::error::Error;
+
+use common::{ToyGf4, ToyGf16, ToyGf256, ToyWide};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use uov_crypto::{
     CompactSigningKey, CompactVerifyingKey, CompressedSigningKey, ExpandedSigningKey,
-    ExpandedVerifyingKey, GenerateError, InvalidLength, Params, Signature, Sizes, UovIp, UovIs,
+    ExpandedVerifyingKey, GenerateError, InvalidLength, Params, SeedError, Signature, Sizes, UovIp,
+    UovIs,
     field::BinaryField,
     signature::{
         Keypair, MultipartVerifier, RandomizedMultipartSigner, RandomizedSigner, SignatureEncoding,
@@ -35,7 +38,7 @@ fn round_trip<P: Params>() {
         cpk.verify(b"message", &signature).unwrap();
         epk.multipart_verify(&[b"m", b"essage"], &signature)
             .unwrap();
-        // ToyGf4 has a 16-bit target, which wrong messages can hit by chance.
+        // Some toys have a 16-bit target, which wrong messages can hit by chance.
         if P::M * P::Field::BITS > 16 {
             assert!(epk.verify(b"massage", &signature).is_err());
         }
@@ -55,6 +58,8 @@ fn custom_parameters_round_trip() {
     for _ in 0..50 {
         round_trip::<ToyGf4>();
         round_trip::<ToyGf16>();
+        round_trip::<ToyGf256>();
+        round_trip::<ToyWide>();
     }
 }
 
@@ -130,6 +135,18 @@ fn debug_hides_secrets() {
 }
 
 #[test]
+fn debug_shows_signatures() {
+    let mut bytes = vec![0; UovIs::SIGNATURE_LEN];
+    bytes[0] = 0x0a;
+    let signature = Signature::<UovIs>::from_bytes(&bytes).unwrap();
+    let zeros = "00".repeat(bytes.len() - 1);
+    assert_eq!(
+        format!("{signature:?}"),
+        format!("Signature<uov-Is>(0a{zeros})")
+    );
+}
+
+#[test]
 fn standard_conversions_match_the_named_methods() {
     let key = CompactSigningKey::<UovIp>::try_from(&[7; 32][..]).unwrap();
     let verifying_key = key.verifying_key();
@@ -158,6 +175,12 @@ fn secret_bytes_compare_by_content() {
         changed[i] ^= 1;
         assert_ne!(bytes, changed, "byte {i}");
     }
+
+    // Equal differences must not cancel out.
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    changed[1] ^= 1;
+    assert_ne!(bytes, changed);
 }
 
 #[test]
@@ -187,7 +210,7 @@ impl std::fmt::Display for Broken {
     }
 }
 
-impl std::error::Error for Broken {}
+impl Error for Broken {}
 
 /// Repeats one byte, or fails without one.
 struct ConstantRng(Option<u8>);
@@ -230,4 +253,31 @@ fn repeated_rejection_is_reported() {
     let rng = &mut ConstantRng(Some(rejected));
     let error = CompressedSigningKey::<ToyGf16>::try_generate(rng).unwrap_err();
     assert_eq!(error, GenerateError::AttemptsExhausted);
+}
+
+#[test]
+fn errors_describe_the_problem() {
+    let length = InvalidLength {
+        expected: 32,
+        actual: 31,
+    };
+    assert_eq!(
+        length.to_string(),
+        "invalid length: expected 32 bytes, got 31"
+    );
+    assert_eq!(
+        SeedError::InvalidLength(length).to_string(),
+        length.to_string()
+    );
+    assert_eq!(
+        SeedError::Rejected.to_string(),
+        "seed rejected by key generation"
+    );
+
+    let rng = GenerateError::Rng(Broken);
+    assert_eq!(rng.to_string(), "the random generator failed");
+    assert_eq!(rng.source().unwrap().to_string(), "broken");
+    let exhausted = GenerateError::<Broken>::AttemptsExhausted;
+    assert!(exhausted.to_string().contains("every seed was rejected"));
+    assert!(exhausted.source().is_none());
 }

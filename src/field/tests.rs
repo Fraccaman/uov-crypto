@@ -94,6 +94,24 @@ fn mul_add_matches_bitsliced() {
     }
 }
 
+#[test]
+#[should_panic = "assertion failed"]
+fn mul_add_each_rejects_missing_vectors() {
+    Gf256::mul_add_each(&mut [0; 11], 4, &[1; 4], &[1, 2, 3]);
+}
+
+#[test]
+#[should_panic = "assertion failed"]
+fn mul_add_each_rejects_overlapping_vectors() {
+    Gf256::mul_add_each(&mut [0; 12], 3, &[1; 4], &[1, 2, 3]);
+}
+
+#[test]
+#[should_panic = "assertion failed"]
+fn mul_add_each_rejects_zero_strides() {
+    Gf256::mul_add_each(&mut [0; 12], 0, &[], &[1, 2, 3]);
+}
+
 proptest! {
     #[test]
     fn mul_add_is_elementwise(
@@ -138,5 +156,32 @@ proptest! {
         check_mul_add_each::<Gf256>(&accs, offset, stride, &a, &scalars);
         let scalars: Vec<u8> = scalars.iter().map(|x| x & 0xf).collect();
         check_mul_add_each::<Gf16>(&accs, offset, stride, &a, &scalars);
+    }
+
+    #[test]
+    fn packing_round_trips(elements in proptest::collection::vec(0u8..16, 0..50)) {
+        prop_assert_eq!(&unpack::<Gf16>(&pack::<Gf16>(&elements), elements.len())[..], &elements);
+        prop_assert_eq!(&pack::<Gf256>(&elements)[..], &elements);
+    }
+
+    /// Runs that start or end within a byte take a different path.
+    #[test]
+    fn add_run_is_elementwise(
+        dst in proptest::collection::vec(any::<u8>(), 20),
+        src in proptest::collection::vec(any::<u8>(), 20),
+        dst_start in 0usize..20,
+        src_start in 0usize..20,
+        len in 0usize..=20,
+    ) {
+        let mut got = dst.clone();
+        add_run::<Gf16>(&mut got, dst_start, &src, src_start, len);
+        for i in 0..40 {
+            let added = if (dst_start..dst_start + len).contains(&i) {
+                get::<Gf16>(&src, i - dst_start + src_start)
+            } else {
+                0
+            };
+            prop_assert_eq!(get::<Gf16>(&got, i), get::<Gf16>(&dst, i) ^ added);
+        }
     }
 }

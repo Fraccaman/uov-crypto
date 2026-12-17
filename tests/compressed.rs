@@ -4,7 +4,7 @@ mod common;
 
 use std::convert::Infallible;
 
-use common::{ToyGf4, ToyGf16};
+use common::{ToyGf4, ToyGf16, ToyGf256, ToyWide};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use sha2::{Digest, Sha256};
 use uov_crypto::{
@@ -57,7 +57,7 @@ fn round_trip<P: Params>() {
     ] {
         verifying_key.verify(msg, &signature).unwrap();
         verifying_key.expand().verify(msg, &signature).unwrap();
-        // ToyGf4 has a 16-bit target, which wrong messages can hit by chance.
+        // Some toys have a 16-bit target, which wrong messages can hit by chance.
         if P::M * P::Field::BITS > 16 {
             assert!(verifying_key.verify(b"other", &signature).is_err());
         }
@@ -77,6 +77,8 @@ fn custom_parameters_round_trip() {
     for _ in 0..4 {
         round_trip::<ToyGf4>();
         round_trip::<ToyGf16>();
+        round_trip::<ToyGf256>();
+        round_trip::<ToyWide>();
     }
 }
 
