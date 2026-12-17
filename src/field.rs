@@ -6,7 +6,8 @@
 //!
 //! With the `simd` feature, [`Gf16`] and [`Gf256`] use NEON, SSE4.2 or AVX2
 //! where available. On AArch64, [`Gf256`] sums carry-less products (PMULL)
-//! where it multiplies a vector by several scalars.
+//! where it multiplies a vector by several scalars. On x86 with AVX-512 and
+//! GFNI, both multiply with GFNI instead of table lookups.
 
 mod gf16;
 mod gf256;
@@ -141,7 +142,8 @@ pub trait BinaryField: 'static {
 }
 
 /// Whether [`Gf256`] multiplies with carry-less products, rather than table
-/// lookups, in [`BinaryField::mul_add_rows`].
+/// lookups, in [`BinaryField::mul_add_rows`]. GFNI, which x86 detects at run
+/// time, does not count.
 pub(crate) const CARRY_LESS: bool = simd::pmull::SUPPORTED;
 
 /// Adds the `rows` whose mask is `0xff`, rather than 0, to `acc`. Rows are as

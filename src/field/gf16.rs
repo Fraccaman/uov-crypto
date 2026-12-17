@@ -25,10 +25,11 @@ impl BinaryField for Gf16 {
     fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
         assert_eq!(acc.len(), a.len());
         let accelerated = acc.len() > Self::BITSLICED_MAX_LEN
-            && simd::mul_add(acc, a, || {
-                let [a, b, c, d] = multiples(scalar, Self::double);
-                [a, b, c, d, a << 4, b << 4, c << 4, d << 4]
-            });
+            && (simd::gfni::mul_add::<Self>(acc, a, scalar)
+                || simd::mul_add(acc, a, || {
+                    let [a, b, c, d] = multiples(scalar, Self::double);
+                    [a, b, c, d, a << 4, b << 4, c << 4, d << 4]
+                }));
         if !accelerated {
             Self::mul_add_bitsliced(acc, a, scalar);
         }
@@ -37,7 +38,8 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) {
         assert_eq!(a.len(), acc.len() * scalars.len());
-        let accelerated = simd::mul_add_many(acc, a, scalars, Self::bit_products);
+        let accelerated = simd::gfni::mul_add_many::<Self>(acc, a, scalars)
+            || simd::mul_add_many(acc, a, scalars, Self::bit_products);
         if !accelerated {
             for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
                 Self::mul_add_bitsliced(acc, a, scalar);
@@ -48,7 +50,9 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add_triangle(accs: &mut [u8], a: &[u8], scalars: &[u8]) {
         check_triangle(accs.len(), a, scalars);
-        if !simd::mul_add_triangle(accs, a, scalars, Self::bit_products) {
+        if !simd::gfni::mul_add_triangle::<Self>(accs, a, scalars)
+            && !simd::mul_add_triangle(accs, a, scalars, Self::bit_products)
+        {
             triangle_by_rows::<Self>(accs, a, scalars);
         }
     }
@@ -56,14 +60,17 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add_quadratic_form(acc: &mut [u8], a: &[u8], x: &[u8]) {
         quadratic_form::<Self>(acc, a, x, |a_x| {
-            simd::mul_add_triangle(a_x, a, x, Self::bit_products)
+            simd::gfni::mul_add_triangle::<Self>(a_x, a, x)
+                || simd::mul_add_triangle(a_x, a, x, Self::bit_products)
         });
     }
 
     #[inline]
     fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) {
         check_strided(accs, stride, a, scalars);
-        if !simd::mul_add_each(accs, stride, a, scalars, Self::bit_products) {
+        if !simd::gfni::mul_add_each::<Self>(accs, stride, a, scalars)
+            && !simd::mul_add_each(accs, stride, a, scalars, Self::bit_products)
+        {
             for (acc, &scalar) in accs.chunks_mut(stride).zip(scalars) {
                 Self::mul_add_bitsliced(&mut acc[..a.len()], a, scalar);
             }
@@ -77,6 +84,10 @@ impl BinaryField for Gf16 {
         rows: impl Iterator<Item = &'a [u8]>,
         scalars: &[u8],
     ) -> bool {
+        // Table lookups decline the same lengths as GFNI.
+        if simd::gfni::available() {
+            return simd::gfni::mul_add_rows::<Self>(accs, len, rows, scalars);
+        }
         simd::mul_add_rows(accs, len, rows, scalars, Self::bit_products)
     }
 }

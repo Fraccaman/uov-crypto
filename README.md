@@ -63,8 +63,13 @@ uov-crypto = { version = "0.1", default-features = false, features = ["simd"] }
 ```
 
 - `simd`: multiplies with byte shuffles, through [`fearless_simd`]. Uses the
-  instruction sets enabled at compile time, so it works without `std`.
-- `std`: with `simd`, also detects SSE4.2 and AVX2 at run time on x86. Not needed on AArch64, where NEON is always on.
+  instruction sets enabled at compile time, so it works without `std`. On
+  AArch64, GF(256) also sums carry-less products (PMULL). On x86 CPUs with
+  AVX-512 and GFNI (Intel Xeon from Ice Lake on, AMD Zen 4 and later),
+  multiplication uses the GFNI instructions instead of shuffles. CPUs with GFNI
+  but not AVX-512, such as Intel Alder Lake and Raptor Lake, keep the shuffles,
+  because `fearless_simd` enables GFNI only with its AVX-512 level.
+- `std`: with `simd`, also detects SSE4.2, AVX2 and AVX-512 with GFNI at run time on x86. Not needed on AArch64, where NEON is always on.
 - `parallel`: expands large signing keys, and derives their verifying keys, on several threads with [`rayon`]. Implies `std`.
 
 Work in `parallel` runs on the current `rayon` thread pool; use `ThreadPool::install` to limit the threads.
