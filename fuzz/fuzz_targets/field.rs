@@ -69,8 +69,8 @@ fn check<F: BinaryField>(input: &Input<'_>) {
     let scalars = &scalars[..count];
     axioms::<F>(scalars);
 
-    // Room for a vector per scalar and one more.
-    let room = (count + 1) * stride;
+    // Room for a vector per scalar and one more, and for two rows.
+    let room = ((count + 1) * stride).max(2 * len);
     let data = stretch(input.data, offset + room);
     let a = &data[offset..];
     let acc = stretch(&data[data.len() / 2..], acc_offset + room);
