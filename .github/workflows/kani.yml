@@ -1,0 +1,31 @@
+name: Kani
+
+# Too slow for every pull request.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.ref }}-kani
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    name: Proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      # Pinned, because each version brings its own nightly compiler.
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Install just
+        uses: extractions/setup-just@v4
+      - name: Check the proofs
+        run: just kani

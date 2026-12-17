@@ -117,3 +117,71 @@ fn transpose_square(rows: &mut [u64; SIDE]) {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::field::{Gf16, Gf256};
+
+    /// Holds for every square, since all loops are bounded by constants.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn transpose_square_swaps_indices() {
+        let before: [u64; SIDE] = kani::any();
+        let mut after = before;
+        transpose_square(&mut after);
+
+        let (i, j): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i < SIDE && j < SIDE);
+        assert_eq!(after[i].to_le_bytes()[j], before[j].to_le_bytes()[i]);
+    }
+
+    /// Stands in for inline assembly, which Kani does not support.
+    fn no_barrier<T: ?Sized>(_: &T) {}
+
+    /// Checks `COUNT` vectors of `LEN` elements in `SRC_STRIDE` bytes each.
+    fn check_transpose<
+        F: BinaryField,
+        const COUNT: usize,
+        const LEN: usize,
+        const SRC_STRIDE: usize,
+    >() {
+        const OUT_STRIDE: usize = 2 * SIDE;
+
+        let src: [[u8; SRC_STRIDE]; COUNT] = kani::any();
+        let mut out = [[0; OUT_STRIDE]; LEN];
+        transpose::<F>(
+            src.as_flattened(),
+            SRC_STRIDE,
+            COUNT,
+            LEN,
+            out.as_flattened_mut(),
+            OUT_STRIDE,
+        );
+
+        let (s, e): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(s < COUNT && e < LEN);
+        assert_eq!(field::get::<F>(&out[e], s), field::get::<F>(&src[s], e));
+    }
+
+    macro_rules! proofs {
+        ($($name:ident: $check:expr;)*) => {$(
+            #[kani::proof]
+            #[kani::unwind(17)]
+            #[kani::stub(zeroize::optimization_barrier, no_barrier)]
+            fn $name() {
+                $check;
+            }
+        )*};
+    }
+
+    // Squares that fit the matrix, and ones that overhang it on each side.
+    proofs! {
+        transpose_bytes_square: check_transpose::<Gf256, 8, 8, 8>();
+        transpose_bytes_few: check_transpose::<Gf256, 3, 8, 8>();
+        transpose_bytes_short: check_transpose::<Gf256, 8, 3, 3>();
+        transpose_bytes_overhanging: check_transpose::<Gf256, 9, 9, 9>();
+        transpose_nibbles_even: check_transpose::<Gf16, 3, 4, 2>();
+        transpose_nibbles_odd: check_transpose::<Gf16, 9, 3, 2>();
+    }
+}

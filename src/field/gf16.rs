@@ -93,3 +93,25 @@ impl Gf16 {
         ((a << 1) & 0xf) ^ (bit_mask(a >> 3) & 0x3)
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn mul_add_bitsliced_is_elementwise() {
+        let before: [u8; 3] = kani::any();
+        let a: [u8; 3] = kani::any();
+        let scalar: u8 = kani::any();
+        kani::assume(scalar < 16);
+
+        let mut after = before;
+        Gf16::mul_add_bitsliced(&mut after, &a, scalar);
+
+        let i: usize = kani::any();
+        kani::assume(i < after.len());
+        let product = Gf16::mul(scalar, a[i] & 0xf) | (Gf16::mul(scalar, a[i] >> 4) << 4);
+        assert_eq!(after[i], before[i] ^ product);
+    }
+}

@@ -77,3 +77,23 @@ impl Gf256 {
         (a << 1) ^ (bit_mask(a >> 7) & 0x1b)
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn mul_add_bitsliced_is_elementwise() {
+        let before: [u8; 3] = kani::any();
+        let a: [u8; 3] = kani::any();
+        let scalar: u8 = kani::any();
+
+        let mut after = before;
+        Gf256::mul_add_bitsliced(&mut after, &a, scalar);
+
+        let i: usize = kani::any();
+        kani::assume(i < after.len());
+        assert_eq!(after[i], before[i] ^ Gf256::mul(scalar, a[i]));
+    }
+}

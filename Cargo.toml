@@ -21,6 +21,10 @@ include = [
 [package.metadata.docs.rs]
 all-features = true
 
+# Proofs replace the inline assembly that wipes secrets.
+[package.metadata.kani.unstable]
+stubbing = true
+
 # Criterion options such as `cargo bench -- --quick` break the default harness.
 [lib]
 bench = false
@@ -47,12 +51,22 @@ signature = { version = "3", default-features = false, features = [
 # 1.9.2 introduced bulk wiping of slices.
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
+# Proofs about the SIMD kernels use the scalar fallback.
+[target.'cfg(kani)'.dependencies]
+fearless_simd = { version = "1.3", default-features = false, optional = true, features = [
+  "force_support_fallback",
+] }
+
 [dev-dependencies]
 # A fork of Criterion that CodSpeed can also measure, in CI.
 criterion = { package = "codspeed-criterion-compat", version = "6.1" }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 proptest = "1"
 sha2 = "0.11"
+
+[lints.rust]
+# Set by the Kani model checker.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [[bench]]
 name = "uov"

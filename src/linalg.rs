@@ -183,3 +183,46 @@ fn add_selected_blocks<const N: usize>(
         *r = (u128::from_ne_bytes(*r) ^ sum).to_ne_bytes();
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Checks rows of four blocks from byte `START` on.
+    fn check_add_selected<const START: usize>() {
+        const LEN: usize = 4 * BLOCK;
+        const ROWS: usize = 2;
+
+        let before: [u8; LEN] = kani::any();
+        let rows: [[u8; LEN]; ROWS] = kani::any();
+        let selected: [bool; ROWS] = kani::any();
+
+        let mut after = before;
+        let masks = selected.map(|s| if s { 0xff } else { 0 });
+        add_selected(&mut after, rows.as_flattened(), &masks, START);
+
+        let i: usize = kani::any();
+        kani::assume(i < LEN);
+        let mut want = before[i];
+        for (row, selected) in rows.iter().zip(selected) {
+            if i >= START && selected {
+                want ^= row[i];
+            }
+        }
+        assert_eq!(after[i], want);
+    }
+
+    /// One group of blocks, then a single block.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn add_selected_adds_masked_rows() {
+        check_add_selected::<0>();
+    }
+
+    /// Single blocks only.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn add_selected_keeps_bytes_before_start() {
+        check_add_selected::<{ 2 * BLOCK }>();
+    }
+}
