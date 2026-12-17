@@ -5,12 +5,13 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use uov_crypto::{
-    CompactSigningKey, CompressedSigningKey, Params, Signature, Sizes,
+    CompactSigningKey, CompactVerifyingKey, CompressedSigningKey, CompressedVerifyingKey,
+    ExpandedSigningKey, ExpandedVerifyingKey, Params, Signature, Sizes,
     signature::{MultipartVerifier, RandomizedMultipartSigner, Verifier},
 };
 use uov_crypto_fuzz::{
     SeededRng,
-    params::{ToyGf4, ToyGf16, ToyGf256},
+    params::{ToyGf4, ToyGf16, ToyGf256, ToyWide},
 };
 
 #[derive(Arbitrary, Debug)]
@@ -18,6 +19,7 @@ enum ParameterSet {
     Gf4,
     Gf16,
     Gf256,
+    Wide,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -28,6 +30,8 @@ struct Input<'a> {
     message: Vec<&'a [u8]>,
     flipped_byte: u16,
     flipped_bit: u8,
+    /// Appended to the message to change it.
+    suffix: u8,
 }
 
 /// Signs with both forms of a key, which must give the same signature.
@@ -51,39 +55,91 @@ fn tamper<P: Params>(input: &Input<'_>, signature: &Signature<P>) -> Signature<P
     Signature::from_bytes(&bytes).unwrap()
 }
 
+/// Checks that both forms of a verifying key accept the signature, and with
+/// `wide_target`, reject a tampered signature and a changed message.
+fn verify<P: Params>(
+    input: &Input<'_>,
+    signature: &Signature<P>,
+    small: &impl MultipartVerifier<Signature<P>>,
+    expanded: &ExpandedVerifyingKey<P>,
+    wide_target: bool,
+) {
+    let message = input.message.concat();
+    small.multipart_verify(&input.message, signature).unwrap();
+    expanded.verify(&message, signature).unwrap();
+    if wide_target {
+        let tampered = tamper(input, signature);
+        assert!(small.multipart_verify(&input.message, &tampered).is_err());
+        assert!(expanded.verify(&message, &tampered).is_err());
+        let changed = [&*message, &[input.suffix]].concat();
+        assert!(small.multipart_verify(&[&changed], signature).is_err());
+        assert!(expanded.verify(&changed, signature).is_err());
+    }
+}
+
+/// Checks that every encoding decodes to an equal value.
+fn reencode<P: Params>(
+    signature: &Signature<P>,
+    expanded: &ExpandedSigningKey<P>,
+    expanded_verifying_key: &ExpandedVerifyingKey<P>,
+) {
+    let decoded = Signature::<P>::from_bytes(signature.as_bytes()).unwrap();
+    assert_eq!(&decoded, signature);
+    let decoded = ExpandedSigningKey::<P>::from_bytes(&expanded.to_bytes()).unwrap();
+    assert_eq!(decoded.to_bytes(), expanded.to_bytes());
+    let decoded = ExpandedVerifyingKey::<P>::from_bytes(expanded_verifying_key.as_bytes());
+    assert_eq!(&decoded.unwrap(), expanded_verifying_key);
+}
+
 /// `wide_target` states that forgeries by chance are implausible.
 fn check<P: Params>(input: &Input<'_>, wide_target: bool) {
-    let message = input.message.concat();
-
     let compact = CompactSigningKey::<P>::from_bytes(&input.seed).unwrap();
+    assert_eq!(&*compact.to_bytes(), &input.seed);
     let (expanded, verifying_key) = compact.expand_keypair();
     let expanded_verifying_key = verifying_key.expand();
     assert_eq!(compact.expand().to_bytes(), expanded.to_bytes());
     assert_eq!(compact.verifying_key(), verifying_key);
     assert_eq!(expanded.verifying_key(), expanded_verifying_key);
+    assert_eq!(
+        expanded.to_compact().map(|k| k.to_bytes()),
+        Some(compact.to_bytes())
+    );
+    let decoded = CompactVerifyingKey::<P>::from_bytes(verifying_key.as_bytes()).unwrap();
+    assert_eq!(decoded, verifying_key);
     let signature = sign(input, &compact, &expanded);
-    verifying_key
-        .multipart_verify(&input.message, &signature)
-        .unwrap();
-    expanded_verifying_key.verify(&message, &signature).unwrap();
-    if wide_target {
-        let tampered = tamper(input, &signature);
-        assert!(expanded_verifying_key.verify(&message, &tampered).is_err());
-    }
+    reencode(&signature, &expanded, &expanded_verifying_key);
+    verify(
+        input,
+        &signature,
+        &verifying_key,
+        &expanded_verifying_key,
+        wide_target,
+    );
 
     let Ok(compressed) = CompressedSigningKey::<P>::from_seed(&input.seed) else {
         return;
     };
+    assert_eq!(compressed.seed(), &input.seed);
+    let decoded = CompressedSigningKey::<P>::from_bytes(&compressed.to_bytes()).unwrap();
+    assert_eq!(decoded.to_bytes(), compressed.to_bytes());
     let (expanded, verifying_key) = compressed.expand_keypair();
     let expanded_verifying_key = verifying_key.expand();
     assert_eq!(compressed.expand().to_bytes(), expanded.to_bytes());
     assert_eq!(compressed.verifying_key(), verifying_key);
     assert_eq!(expanded.verifying_key(), expanded_verifying_key);
+    // The oil space comes from key generation, not from the seed.
+    assert!(expanded.to_compact().is_none());
+    let decoded = CompressedVerifyingKey::<P>::from_bytes(verifying_key.as_bytes()).unwrap();
+    assert_eq!(decoded, verifying_key);
     let signature = sign(input, &compressed, &expanded);
-    verifying_key
-        .multipart_verify(&input.message, &signature)
-        .unwrap();
-    expanded_verifying_key.verify(&message, &signature).unwrap();
+    reencode(&signature, &expanded, &expanded_verifying_key);
+    verify(
+        input,
+        &signature,
+        &verifying_key,
+        &expanded_verifying_key,
+        wide_target,
+    );
 }
 
 fuzz_target!(|input: Input<'_>| {
@@ -91,5 +147,7 @@ fuzz_target!(|input: Input<'_>| {
         ParameterSet::Gf4 => check::<ToyGf4>(&input, false),
         ParameterSet::Gf16 => check::<ToyGf16>(&input, false),
         ParameterSet::Gf256 => check::<ToyGf256>(&input, true),
+        // Its target has only 16 bits.
+        ParameterSet::Wide => check::<ToyWide>(&input, false),
     }
 });

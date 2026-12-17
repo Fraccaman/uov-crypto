@@ -1,18 +1,22 @@
-//! Compares the vector kernels with element-wise multiplication.
+//! Checks the field axioms, and compares the vector kernels with element-wise
+//! multiplication.
 
 #![no_main]
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use uov_crypto::field::{BinaryField, Gf16, Gf256};
-use uov_crypto_fuzz::stretch;
+use uov_crypto_fuzz::{params::Gf4, stretch};
 
 #[derive(Arbitrary, Debug)]
 struct Input<'a> {
     len: u8,
-    /// Extra bytes between vectors, and before the first.
+    /// Extra bytes between vectors.
     gap: u8,
+    /// Bytes before the first vector and the first accumulator, so that
+    /// they are aligned differently.
     offset: u8,
+    acc_offset: u8,
     scalars: [u8; 20],
     scalar_count: u8,
     data: &'a [u8],
@@ -28,17 +32,49 @@ fn reference<F: BinaryField>(acc: &mut [u8], a: &[u8], scalar: u8) {
     }
 }
 
+/// Checks multiplication and inversion on the given elements.
+fn axioms<F: BinaryField>(elements: &[u8]) {
+    assert_eq!(F::inv(0), 0, "inv(0)");
+    for &a in elements {
+        assert_eq!(F::mul(a, 1), a, "identity");
+        assert_eq!(F::mul(a, 0), 0, "zero");
+        if a != 0 {
+            assert_eq!(F::mul(a, F::inv(a)), 1, "inverse");
+        }
+        for &b in elements {
+            assert_eq!(F::mul(a, b), F::mul(b, a), "commutativity");
+            for &c in &elements[..elements.len().min(4)] {
+                assert_eq!(
+                    F::mul(F::mul(a, b), c),
+                    F::mul(a, F::mul(b, c)),
+                    "associativity"
+                );
+                assert_eq!(
+                    F::mul(a, b ^ c),
+                    F::mul(a, b) ^ F::mul(a, c),
+                    "distributivity"
+                );
+            }
+        }
+    }
+}
+
 fn check<F: BinaryField>(input: &Input<'_>) {
     let len = usize::from(input.len);
     let offset = usize::from(input.offset % 64);
+    let acc_offset = usize::from(input.acc_offset % 64);
     let stride = len + usize::from(input.gap % 32) + 1;
     let count = usize::from(input.scalar_count) % (input.scalars.len() + 1);
     let scalars = input.scalars.map(|x| x & (0xff >> (8 - F::BITS)));
     let scalars = &scalars[..count];
+    axioms::<F>(scalars);
 
-    let data = stretch(input.data, offset + (count + 1) * stride);
+    // Room for a vector per scalar and one more.
+    let room = (count + 1) * stride;
+    let data = stretch(input.data, offset + room);
     let a = &data[offset..];
-    let acc = stretch(&data[data.len() / 2..], data.len());
+    let acc = stretch(&data[data.len() / 2..], acc_offset + room);
+    let offset = acc_offset;
 
     // One accumulator for many vectors.
     let mut got = acc.clone();
@@ -68,6 +104,8 @@ fn check<F: BinaryField>(input: &Input<'_>) {
 }
 
 fuzz_target!(|input: Input<'_>| {
+    // Gf4 checks the default kernels.
+    check::<Gf4>(&input);
     check::<Gf16>(&input);
     check::<Gf256>(&input);
 });
