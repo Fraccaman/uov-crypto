@@ -129,7 +129,13 @@ fn check_mul_add_rows<F: BinaryField>(
     let mut got = accs.to_vec();
     let mut want = accs.to_vec();
     let accelerated = F::mul_add_rows(&mut got, len, rows.iter().copied(), scalars);
-    let supported = cfg!(all(feature = "simd", target_arch = "aarch64"));
+    let supported = cfg!(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ));
     assert!(accelerated || !supported || !(16..=128).contains(&len));
     if accelerated {
         for (acc, row) in want.chunks_exact_mut(len).zip(rows) {

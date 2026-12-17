@@ -36,6 +36,11 @@ pub(in crate::field) fn add_selected(acc: &mut [u8], rows: &[u8], masks: &[u8]) 
             return true;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(simd) = level.as_wasm_simd128() {
+        run(simd, acc, rows, masks);
+        return true;
+    }
     false
 }
 
