@@ -58,6 +58,18 @@ impl BinaryField for Gf256 {
             }
         }
     }
+
+    #[inline]
+    fn mul_add_rows<'a>(
+        accs: &mut [u8],
+        len: usize,
+        rows: impl Iterator<Item = &'a [u8]>,
+        scalars: &[u8],
+    ) -> bool {
+        simd::mul_add_rows(accs, len, rows, scalars, |scalars| {
+            multiples_of_each(scalars, Self::double)
+        })
+    }
 }
 
 impl Gf256 {

@@ -7,8 +7,18 @@
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 ))]
+mod rows;
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+))]
 mod shuffle;
 
+#[cfg(all(
+    feature = "simd",
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+))]
+pub(super) use self::rows::mul_add_rows;
 #[cfg(all(
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
@@ -19,7 +29,7 @@ pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many};
     feature = "simd",
     any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
 )))]
-pub(super) use self::unsupported::{mul_add, mul_add_each, mul_add_many};
+pub(super) use self::unsupported::{mul_add, mul_add_each, mul_add_many, mul_add_rows};
 
 /// Scalars whose bit products are computed together.
 const BATCH: usize = 16;
@@ -51,6 +61,17 @@ mod unsupported {
         _: &mut [u8],
         _: usize,
         _: &[u8],
+        _: &[u8],
+        _: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+    ) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_rows<'a>(
+        _: &mut [u8],
+        _: usize,
+        _: impl Iterator<Item = &'a [u8]>,
         _: &[u8],
         _: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
     ) -> bool {

@@ -39,12 +39,45 @@ pub(crate) fn evaluate_public<P: Params>(pk: &[u8], s: &[u8]) -> Vec<u8> {
     let mb = P::M_BYTES;
     let (p1, rest) = pk.split_at(P::P1_LEN);
     let (p2, p3) = rest.split_at(P::P2_LEN);
+    let (sv, so) = s.split_at(P::V);
 
+    // Products keep sums in registers, while buckets cost a scattered store per
+    // coefficient. With table lookups, products still lose for long m-vectors.
+    // The bound is empirical, between the 1.3 MB of `UovIII`, where products
+    // are 6% faster, and the 3.2 MB of `UovV`, where they are 11% slower, on an
+    // Apple M3 Max. Measure it again if multiplication changes.
+    if P::EXPANDED_VERIFYING_KEY_LEN > 2 << 20 {
+        return evaluate_in_buckets::<P>(p1, p2, p3, sv, so, mb);
+    }
+
+    // The products of the matrix with `s`.
+    let mut products = vec![0u8; P::N * mb];
+    let p1_rows = triangle_rows(p1, P::V, mb);
+    let p2_rows = p2.chunks_exact(P::M * mb);
+    let p3_rows = triangle_rows(p3, P::M, mb);
+    if P::Field::mul_add_rows(&mut products[..P::V * mb], mb, p1_rows, sv)
+        && P::Field::mul_add_rows(&mut products, mb, p2_rows.chain(p3_rows), so)
+    {
+        let mut out = vec![0u8; mb];
+        P::Field::mul_add_many(&mut out, &products, s);
+        return out;
+    }
+    evaluate_in_buckets::<P>(p1, p2, p3, sv, so, mb)
+}
+
+/// Evaluates the public map by sorting coefficients into buckets.
+fn evaluate_in_buckets<P: Params>(
+    p1: &[u8],
+    p2: &[u8],
+    p3: &[u8],
+    sv: &[u8],
+    so: &[u8],
+    mb: usize,
+) -> Vec<u8> {
     let mut buckets = vec![0u8; mb << P::Field::BITS];
     let mut accumulate =
         |coefficients: &[u8], si, sj: &[u8]| add_monomials::<P>(&mut buckets, coefficients, si, sj);
 
-    let (sv, so) = s.split_at(P::V);
     for (i, row) in triangle_rows(p1, P::V, mb).enumerate() {
         accumulate(row, sv[i], &sv[i..]);
     }

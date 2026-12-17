@@ -69,8 +69,8 @@ fn check<F: BinaryField>(input: &Input<'_>) {
     let scalars = &scalars[..count];
     axioms::<F>(scalars);
 
-    // Room for a vector per scalar and one more.
-    let room = (count + 1) * stride;
+    // Room for a vector per scalar and one more, and for two rows.
+    let room = ((count + 1) * stride).max(2 * len);
     let data = stretch(input.data, offset + room);
     let a = &data[offset..];
     let acc = stretch(&data[data.len() / 2..], acc_offset + room);
@@ -93,6 +93,23 @@ fn check<F: BinaryField>(input: &Input<'_>) {
         reference::<F>(&mut want[offset + i * stride..][..len], &a[..len], scalar);
     }
     assert_eq!(got, want, "mul_add_each");
+
+    // Rows of different lengths, if the kernel supports `len`.
+    let counts = [count, count / 2];
+    let rows = || counts.iter().map(|&count| &a[..count * len]);
+    let mut got = acc.clone();
+    if F::mul_add_rows(&mut got[offset..][..2 * len], len, rows(), scalars) {
+        let mut want = acc.clone();
+        for (i, row) in rows().enumerate() {
+            let scalars = &scalars[count - counts[i]..];
+            for (a, &scalar) in row.chunks_exact(len).zip(scalars) {
+                reference::<F>(&mut want[offset + i * len..][..len], a, scalar);
+            }
+        }
+        assert_eq!(got, want, "mul_add_rows");
+    } else {
+        assert_eq!(got, acc, "mul_add_rows");
+    }
 
     if let Some(&scalar) = scalars.first() {
         let mut got = acc.clone();
