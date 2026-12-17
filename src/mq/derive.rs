@@ -2,8 +2,6 @@
 
 use alloc::{vec, vec::Vec};
 
-use zeroize::Zeroizing;
-
 use super::{triangle_rows, unpack_o};
 use crate::{
     field::{self, BinaryField},
@@ -16,6 +14,16 @@ use crate::{
 /// Smaller ones, as for [`UovIp`](crate::UovIp) and [`UovIs`](crate::UovIs),
 /// can get slower.
 const PARALLEL_THRESHOLD: usize = 1 << 24;
+
+/// Columns of `O` that a task of a matrix product multiplies by. Few enough for
+/// their results to stay in cache.
+const COLUMNS: usize = 8;
+
+/// The elements of a row of `O` in the columns of a task.
+fn task_columns(o_row: &[u8], task: usize) -> &[u8] {
+    let columns = &o_row[task * COLUMNS..];
+    &columns[..columns.len().min(COLUMNS)]
+}
 
 /// Whether to split matrix products, which each multiply about `P1` by `M`
 /// scalars.
@@ -82,12 +90,18 @@ fn add_p1_o<P: Params>(p2: &mut [u8], p1: &[u8], o: &[u8]) {
     }
 
     let mut product = SecretBytes::zeros(P::P2_LEN);
-    for_each_chunk(&mut product, P::V * mb, parallel::<P>(), |i, out| {
-        for k in 0..P::V {
-            let col = &p1_cols[k * (k + 1) / 2 * mb..][..(k + 1) * mb];
-            P::Field::mul_add(&mut out[..(k + 1) * mb], col, o[k * P::M + i]);
-        }
-    });
+    let stride = P::V * mb;
+    for_each_chunk(
+        &mut product,
+        COLUMNS * stride,
+        parallel::<P>(),
+        |task, out| {
+            for (k, o_row) in o.chunks_exact(P::M).enumerate() {
+                let col = &p1_cols[k * (k + 1) / 2 * mb..][..(k + 1) * mb];
+                P::Field::mul_add_each(out, stride, col, task_columns(o_row, task));
+            }
+        },
+    );
     add_transposed::<P>(p2, &product);
 }
 
@@ -95,11 +109,20 @@ fn add_p1_o<P: Params>(p2: &mut [u8], p1: &[u8], o: &[u8]) {
 fn add_p1t_o<P: Params>(f: &mut [u8], p1: &[u8], o: &[u8]) {
     let mb = P::M_BYTES;
     let mut product = SecretBytes::zeros(P::P2_LEN);
-    for_each_chunk(&mut product, P::V * mb, parallel::<P>(), |i, out| {
-        for (j, row) in triangle_rows(p1, P::V, mb).enumerate() {
-            P::Field::mul_add(&mut out[j * mb..], row, o[j * P::M + i]);
-        }
-    });
+    let stride = P::V * mb;
+    for_each_chunk(
+        &mut product,
+        COLUMNS * stride,
+        parallel::<P>(),
+        |task, out| {
+            for (j, (row, o_row)) in triangle_rows(p1, P::V, mb)
+                .zip(o.chunks_exact(P::M))
+                .enumerate()
+            {
+                P::Field::mul_add_each(&mut out[j * mb..], stride, row, task_columns(o_row, task));
+            }
+        },
+    );
     add_transposed::<P>(f, &product);
 }
 
@@ -115,27 +138,19 @@ fn add_transposed<P: Params>(dst: &mut [u8], src: &[u8]) {
 
 /// Computes `P3 = Upper(O^T * F)` from `F = P1 * O + P2`.
 fn p3<P: Params>(f: &[u8], o: &[u8]) -> Vec<u8> {
-    /// Rows of F processed at a time, to stay in cache.
-    const ROWS: usize = 4;
-    /// Rows of the square per task.
-    const TASK_ROWS: usize = 8;
-
     let mb = P::M_BYTES;
     let row_len = P::M * mb;
     let mut square = SecretBytes::zeros(P::M * row_len);
-    let task_len = TASK_ROWS * row_len;
-    for_each_chunk(&mut square, task_len, parallel::<P>(), |task, rows| {
-        let mut scalars = Zeroizing::new([0u8; ROWS]);
-        for (f_rows, o_rows) in f.chunks(ROWS * row_len).zip(o.chunks(ROWS * P::M)) {
-            let scalars = &mut scalars[..o_rows.len() / P::M];
-            for (a, out) in (task * TASK_ROWS..).zip(rows.chunks_exact_mut(row_len)) {
-                for (scalar, o_row) in scalars.iter_mut().zip(o_rows.chunks_exact(P::M)) {
-                    *scalar = o_row[a];
-                }
-                P::Field::mul_add_many(out, f_rows, scalars);
+    for_each_chunk(
+        &mut square,
+        COLUMNS * row_len,
+        parallel::<P>(),
+        |task, rows| {
+            for (f_row, o_row) in f.chunks_exact(row_len).zip(o.chunks_exact(P::M)) {
+                P::Field::mul_add_each(rows, row_len, f_row, task_columns(o_row, task));
             }
-        }
-    });
+        },
+    );
 
     let mut p3 = Vec::with_capacity(P::P3_LEN);
     for a in 0..P::M {
