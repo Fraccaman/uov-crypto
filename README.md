@@ -77,41 +77,41 @@ Work in `parallel` runs on the current `rayon` thread pool; use `ThreadPool::ins
 
 ## Benchmarks
 
-Median times on an Apple M3 Max (NEON) with Rust 1.94, for 32-byte messages. Run `cargo bench` to reproduce them.
+Median times on an Apple M3 Max (NEON) with Rust 1.100, for 32-byte messages. Run `cargo bench` to reproduce them.
 
 Default features, one thread, in microseconds:
 
 | Operation                     | `UovIp` | `UovIs` | `UovIII` | `UovV` |
 |-------------------------------|--------:|--------:|---------:|-------:|
-| Key generation                |     431 |     653 |    2,211 |  6,559 |
-| Key generation (compressed)   |     621 |     934 |    2,652 |  7,285 |
-| Key expansion                 |     651 |     912 |    3,213 |  9,547 |
-| Signing (expanded key)        |    19.4 |    23.3 |     52.3 |    109 |
-| Signing (compact key)         |    69.3 |    90.1 |      217 |    460 |
-| Signing (compressed key)      |    67.1 |    86.7 |      210 |    444 |
-| Verification (expanded key)   |    15.1 |    14.7 |     40.5 |   69.5 |
-| Verification (compact key)    |    39.6 |    44.1 |      125 |    262 |
-| Verification (compressed key) |    44.3 |    50.0 |      131 |    282 |
+| Key generation                |     279 |     419 |    1,390 |  4,237 |
+| Key generation (compressed)   |     377 |     655 |    1,706 |  5,063 |
+| Key expansion                 |     398 |     588 |    1,956 |  6,174 |
+| Signing (expanded key)        |    11.4 |    20.1 |     35.5 |   75.5 |
+| Signing (compact key)         |    45.9 |    74.9 |      160 |    355 |
+| Signing (compressed key)      |    42.2 |    72.4 |      152 |    340 |
+| Verification (expanded key)   |     7.0 |    10.0 |     27.3 |   58.8 |
+| Verification (compact key)    |    29.5 |    37.4 |      110 |    247 |
+| Verification (compressed key) |    34.4 |    43.2 |      116 |    264 |
 
-Key generation goes from a fresh seed to the key pair. Key expansion derives the expanded signing key and the compact verifying key from a compact signing key; it pays off after 14 to 28 signatures.
+Key generation goes from a fresh seed to the key pair. Key expansion derives the expanded signing key and the compact verifying key from a compact signing key; it pays off after 11 to 22 signatures.
 
 Speedup from `simd` over the portable build (`default-features = false`):
 
 | Operation                     | `UovIp` | `UovIs` | `UovIII` | `UovV` |
 |-------------------------------|--------:|--------:|---------:|-------:|
-| Key generation                |    3.2x |    2.1x |     4.1x |   4.3x |
-| Key expansion                 |    3.1x |    2.1x |     4.2x |   4.3x |
-| Signing (expanded key)        |    2.3x |    1.6x |     3.1x |   3.4x |
-| Signing (compact key)         |    2.3x |    1.3x |     2.3x |   2.1x |
-| Verification (expanded key)   |    1.2x |    0.9x |     1.0x |   1.0x |
+| Key generation                |    4.9x |    3.2x |     6.4x |   6.6x |
+| Key expansion                 |    5.1x |    3.2x |     6.5x |   6.5x |
+| Signing (expanded key)        |    3.7x |    1.7x |     4.4x |   4.7x |
+| Signing (compact key)         |    3.2x |    1.5x |     3.0x |   2.5x |
+| Verification (expanded key)   |    2.4x |    1.2x |     1.5x |   1.2x |
 
 Key expansion with `parallel`, in microseconds:
 
 | Threads | `UovIp` | `UovIs` | `UovIII` | `UovV` |
 |---------|--------:|--------:|---------:|-------:|
-| 1       |     651 |     912 |    3,213 |  9,547 |
-| 8       |     625 |     936 |    1,063 |  2,177 |
-| Speedup |    1.0x |    1.0x |     3.0x |   4.4x |
+| 1       |     397 |     597 |    2,044 |  6,587 |
+| 8       |     394 |     598 |      903 |  1,800 |
+| Speedup |    1.0x |    1.0x |     2.3x |   3.7x |
 
 `UovIp` and `UovIs` keys are too small to gain from threads and stay on the calling one, as do signing and verification with expanded keys.
 
