@@ -156,6 +156,11 @@ pub(in crate::field) fn mul_add_rows<'a>(
             return true;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(simd) = level.as_wasm_simd128() {
+        run_nibbles(simd, accs, len, rows, scalars, bits);
+        return true;
+    }
     false
 }
 

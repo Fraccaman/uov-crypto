@@ -132,6 +132,44 @@ jobs:
           cargo test --locked --lib field::
           cargo test --locked --test kat
 
+  wasm:
+    name: WebAssembly (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # With SIMD 128, the field arithmetic uses vectors; without, the
+        # portable code.
+        include:
+          # Regenerating the known-answer files takes minutes without SIMD.
+          # The simd128 job checks them on WebAssembly, and the native
+          # no-default-features job on the portable code.
+          - name: portable
+            rustflags: ""
+            test_args: -- --exact --skip uov_ip --skip uov_is --skip uov_iii --skip uov_v
+          - name: simd128
+            rustflags: -C target-feature=+simd128
+            test_args: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: wasm32-unknown-unknown,wasm32-wasip1
+          cache-key: wasm-${{ matrix.name }}
+          rustflags: -D warnings ${{ matrix.rustflags }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasmtime
+      - name: Install just
+        uses: extractions/setup-just@v4
+      # Without an operating system: browsers and other hosts.
+      - name: Build the library
+        run: just wasm-check
+      # With WASI, which gives the tests a clock, files and randomness.
+      - name: Run tests
+        run: just wasm-test --all-features ${{ matrix.test_args }}
+
   msrv:
     name: Minimum Rust version
     runs-on: ubuntu-latest

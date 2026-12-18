@@ -1,4 +1,5 @@
-//! Accelerated kernels, or stubs on targets without them.
+//! Accelerated kernels, or stubs on targets without them: NEON, AVX2, SSE4.2
+//! and WebAssembly SIMD 128.
 //!
 //! Kernels return whether they did the work. If not, `acc` is unchanged and
 //! the caller must use portable code.
@@ -23,39 +24,74 @@ pub(super) mod gfni;
 pub(super) mod pmull;
 #[cfg(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 ))]
 mod rows;
 #[cfg(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 ))]
 mod select;
 #[cfg(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 ))]
 mod shuffle;
 
 #[cfg(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 ))]
 pub(super) use self::rows::mul_add_rows;
 #[cfg(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 ))]
 pub(super) use self::select::add_selected;
 #[cfg(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 ))]
 pub(super) use self::shuffle::{mul_add, mul_add_each, mul_add_many, mul_add_triangle};
 
 #[cfg(not(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 )))]
 pub(super) use self::unsupported::{
     add_selected, mul_add, mul_add_each, mul_add_many, mul_add_rows, mul_add_triangle,
@@ -158,7 +194,12 @@ const BATCH: usize = 16;
 
 #[cfg(not(all(
     feature = "simd",
-    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
 )))]
 mod unsupported {
     use super::BATCH;

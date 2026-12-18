@@ -1,8 +1,8 @@
 //! Split-nibble multiplication with in-register table lookups.
 //!
 //! Multiplication by a fixed scalar is linear, so the product of a byte is the
-//! XOR of two lookups, one per nibble, in 16-byte tables. Only NEON, AVX2 and
-//! SSE4.2 are supported.
+//! XOR of two lookups, one per nibble, in 16-byte tables. Only NEON, AVX2,
+//! SSE4.2 and WebAssembly SIMD 128 are supported.
 
 use fearless_simd::{Level, Simd, SimdBase, SimdInt, u8x16};
 
@@ -102,6 +102,13 @@ macro_rules! with_constant_time_shuffle {
                     $body;
                     break 'dispatch true;
                 }
+            }
+            // Engines compile swizzles to PSHUFB or TBL, which take constant
+            // time.
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if let Some($simd) = level.as_wasm_simd128() {
+                $body;
+                break 'dispatch true;
             }
             false
         }

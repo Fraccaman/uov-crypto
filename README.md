@@ -68,7 +68,8 @@ uov-crypto = { version = "0.1", default-features = false, features = ["simd"] }
   AVX-512 and GFNI (Intel Xeon from Ice Lake on, AMD Zen 4 and later),
   multiplication uses the GFNI instructions instead of shuffles. CPUs with GFNI
   but not AVX-512, such as Intel Alder Lake and Raptor Lake, keep the shuffles,
-  because `fearless_simd` enables GFNI only with its AVX-512 level.
+  because `fearless_simd` enables GFNI only with its AVX-512 level. On
+  WebAssembly, build with `-C target-feature=+simd128` to use SIMD 128.
 - `std`: with `simd`, also detects SSE4.2, AVX2 and AVX-512 with GFNI at run time on x86. Not needed on AArch64, where NEON is always on.
 - `parallel`: expands large signing keys, and derives their verifying keys, on several threads with [`rayon`]. Implies `std`.
 
