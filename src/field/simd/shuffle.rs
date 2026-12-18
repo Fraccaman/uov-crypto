@@ -4,13 +4,10 @@
 //! XOR of two lookups, one per nibble, in 16-byte tables. Only NEON, AVX2,
 //! SSE4.2 and WebAssembly SIMD 128 are supported.
 
-use fearless_simd::{Level, Simd, SimdBase, SimdInt, u8x16};
+use fearless_simd::{Simd, SimdBase, SimdInt, u8x16};
 
-use super::BATCH;
+use super::{BATCH, BLOCK};
 use crate::{field::bit_mask, secret::SecretBytes};
-
-/// Bytes in a shuffle table and in the narrowest vector.
-const BLOCK: usize = 16;
 
 /// Vectors of an accumulator that are summed in registers at a time, limited by
 /// the 16 registers of AVX2.
@@ -32,7 +29,7 @@ const INDEX_BITS: [[u8; BLOCK]; 4] = {
 };
 
 /// The `BLOCK` bytes from index `n` on select the last `n` bytes of a block.
-pub(super) const TAIL_MASK: [u8; 2 * BLOCK] = {
+const TAIL_MASK: [u8; 2 * BLOCK] = {
     let mut mask = [0; 2 * BLOCK];
     let mut i = BLOCK;
     while i < 2 * BLOCK {
@@ -73,55 +70,13 @@ fn span<S: Simd>(simd: S, basis: impl Iterator<Item = u8>) -> u8x16<S> {
     table
 }
 
-#[inline(always)]
-fn level() -> Level {
-    #[cfg(feature = "std")]
-    return Level::new();
-    #[cfg(not(feature = "std"))]
-    Level::baseline()
-}
-
-/// Evaluates `$body` with `$simd` bound to the best supported instruction set.
-/// Yields whether there is one.
-macro_rules! with_constant_time_shuffle {
-    (|$simd:ident| $body:expr) => {
-        'dispatch: {
-            let level = level();
-            #[cfg(target_arch = "aarch64")]
-            if let Some($simd) = level.as_neon() {
-                $body;
-                break 'dispatch true;
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if let Some($simd) = level.as_avx2() {
-                    $body;
-                    break 'dispatch true;
-                }
-                if let Some($simd) = level.as_sse4_2() {
-                    $body;
-                    break 'dispatch true;
-                }
-            }
-            // Engines compile swizzles to PSHUFB or TBL, which take constant
-            // time.
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            if let Some($simd) = level.as_wasm_simd128() {
-                $body;
-                break 'dispatch true;
-            }
-            false
-        }
-    };
-}
-
 /// Adds to `acc` the product of `a` with a scalar, given as its products with
 /// each bit of a byte.
 ///
 /// Returns `false`, leaving `acc` unchanged, without a supported instruction
 /// set.
 #[inline(always)]
-pub(in crate::field) fn mul_add(acc: &mut [u8], a: &[u8], bits: impl FnOnce() -> [u8; 8]) -> bool {
+pub(super) fn mul_add(acc: &mut [u8], a: &[u8], bits: impl FnOnce() -> [u8; 8]) -> bool {
     with_constant_time_shuffle!(|simd| run(simd, acc, a, &bits()))
 }
 
@@ -130,7 +85,7 @@ pub(in crate::field) fn mul_add(acc: &mut [u8], a: &[u8], bits: impl FnOnce() ->
 ///
 /// Returns `false` under the same conditions as [`mul_add`].
 #[inline(always)]
-pub(in crate::field) fn mul_add_many(
+pub(super) fn mul_add_many(
     acc: &mut [u8],
     a: &[u8],
     scalars: &[u8],
@@ -144,7 +99,7 @@ pub(in crate::field) fn mul_add_many(
 ///
 /// Returns `false` under the same conditions as [`mul_add`].
 #[inline(always)]
-pub(in crate::field) fn mul_add_triangle(
+pub(super) fn mul_add_triangle(
     accs: &mut [u8],
     a: &[u8],
     scalars: &[u8],
@@ -158,7 +113,7 @@ pub(in crate::field) fn mul_add_triangle(
 ///
 /// Returns `false` under the same conditions as [`mul_add`].
 #[inline(always)]
-pub(in crate::field) fn mul_add_each(
+pub(super) fn mul_add_each(
     accs: &mut [u8],
     stride: usize,
     a: &[u8],
@@ -299,7 +254,7 @@ pub(super) fn add_each<'a, S: Simd, const G: usize>(
 
 /// Nibble products of the `G` scalars from index `first` of `bits`.
 #[inline(always)]
-fn tables<S: Simd, const G: usize>(
+pub(super) fn tables<S: Simd, const G: usize>(
     simd: S,
     bits: &[[u8; BATCH]; 8],
     first: usize,
@@ -328,7 +283,7 @@ fn widen<S: Simd, const G: usize>(
 }
 
 /// The nibble products of a scalar, as the bytes of the results of [`tables`].
-type Table = [[u8; BLOCK]; 2];
+pub(super) type Table = [[u8; BLOCK]; 2];
 
 /// Stores the tables of up to [`BATCH`] scalars.
 #[inline(always)]
@@ -387,15 +342,26 @@ fn run_triangle<S: Simd>(
     let len = accs.len() / scalars.len();
     let mut tables = SecretBytes::zeros(scalars.len() * size_of::<Table>());
     let (tables, _) = tables.as_chunks_mut().0.as_chunks_mut();
+    store_all_tables(simd, tables, scalars, bits);
+    kernel_triangle(simd, accs, len, a, tables);
+}
+
+/// Stores the tables of all `scalars` in `out`, one per scalar.
+#[inline(always)]
+pub(super) fn store_all_tables<S: Simd>(
+    simd: S,
+    out: &mut [Table],
+    scalars: &[u8],
+    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
+) {
     simd.vectorize(
         #[inline(always)]
         || {
-            for (tables, scalars) in tables.chunks_mut(BATCH).zip(scalars.chunks(BATCH)) {
-                store_tables(simd, tables, scalars, &bits);
+            for (out, scalars) in out.chunks_mut(BATCH).zip(scalars.chunks(BATCH)) {
+                store_tables(simd, out, scalars, &bits);
             }
         },
     );
-    kernel_triangle(simd, accs, len, a, tables);
 }
 
 /// [`kernel_many`] for each vector of `len` bytes in `accs`, with a row of the

@@ -1,9 +1,8 @@
 //! Sums of rows selected by masks, which pivoting uses.
 
-use fearless_simd::{Level, Simd, SimdBase, u8x16};
+use fearless_simd::{Simd, SimdBase, u8x16};
 
-/// Bytes in a vector.
-const BLOCK: usize = 16;
+use super::BLOCK;
 
 /// Blocks summed in registers at a time.
 const GROUP: usize = 6;
@@ -16,32 +15,7 @@ const GROUP: usize = 6;
 #[inline(always)]
 pub(in crate::field) fn add_selected(acc: &mut [u8], rows: &[u8], masks: &[u8]) -> bool {
     assert!(acc.len().is_multiple_of(BLOCK));
-    #[cfg(feature = "std")]
-    let level = Level::new();
-    #[cfg(not(feature = "std"))]
-    let level = Level::baseline();
-    #[cfg(target_arch = "aarch64")]
-    if let Some(simd) = level.as_neon() {
-        run(simd, acc, rows, masks);
-        return true;
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if let Some(simd) = level.as_avx2() {
-            run(simd, acc, rows, masks);
-            return true;
-        }
-        if let Some(simd) = level.as_sse4_2() {
-            run(simd, acc, rows, masks);
-            return true;
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some(simd) = level.as_wasm_simd128() {
-        run(simd, acc, rows, masks);
-        return true;
-    }
-    false
+    with_constant_time_shuffle!(|simd| run(simd, acc, rows, masks))
 }
 
 #[inline(always)]

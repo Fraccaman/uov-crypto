@@ -1,25 +1,25 @@
-//! Products of rows of packed vectors with the same scalars.
+//! Products of rows of packed vectors with the same scalars, with table
+//! lookups or, through [`Multiplier`], the instructions of `pmull` and `gfni`.
 //!
 //! The scalars are prepared once for all rows, and the sum of a row stays in
 //! registers until it is complete.
 
-use alloc::vec::Vec;
+use alloc::vec;
 
-use fearless_simd::{Level, Simd, SimdBase, SimdInt, u8x16};
+use fearless_simd::{Simd, SimdBase, SimdInt, u8x16};
 
-use super::BATCH;
-use crate::field::bit_mask;
-
-/// Bytes in a shuffle table and in the narrowest vector.
-const BLOCK: usize = 16;
+use super::{
+    BATCH, BLOCK,
+    shuffle::{self, Table},
+};
 
 /// Registers for the sum of a row. SSE4.2 and AVX2 have 16 in all, and need
 /// some for tables and temporaries.
 pub(super) const MAX_SUMS: usize = 8;
 
-/// Multiplication by scalars that are prepared in advance.
-///
-/// Carry-less products implement this too, in the sibling module `pmull`.
+/// Multiplication by scalars that are prepared in advance: by table lookups
+/// here, and by carry-less products and GFNI in the sibling modules `pmull`
+/// and `gfni`.
 pub(super) trait Multiplier<S: Simd, V>: Copy {
     /// A scalar in the form that is stored.
     type Prepared;
@@ -38,11 +38,12 @@ pub(super) trait Multiplier<S: Simd, V>: Copy {
     fn finish(sum: Self::Sum) -> V;
 }
 
-/// Products of a scalar with every low and every high nibble of a byte.
+/// Products of a scalar with every low and every high nibble of a byte, as
+/// [`shuffle`] looks them up.
 #[derive(Clone, Copy)]
-struct Nibbles<V> {
-    lo: V,
-    hi: V,
+pub(super) struct Nibbles<V> {
+    pub(super) lo: V,
+    pub(super) hi: V,
 }
 
 impl<S, V> Multiplier<S, V> for Nibbles<V>
@@ -50,14 +51,14 @@ where
     S: Simd,
     V: SimdInt<S, Element = u8, ByteVector = V, Block = u8x16<S>>,
 {
-    type Prepared = Nibbles<[u8; BLOCK]>;
+    type Prepared = Table;
     type Sum = V;
 
     #[inline(always)]
-    fn load(simd: S, prepared: &Self::Prepared) -> Self {
+    fn load(simd: S, [lo, hi]: &Table) -> Self {
         Self {
-            lo: V::block_splat(u8x16::from_slice(simd, &prepared.lo)),
-            hi: V::block_splat(u8x16::from_slice(simd, &prepared.hi)),
+            lo: V::block_splat(u8x16::from_slice(simd, lo)),
+            hi: V::block_splat(u8x16::from_slice(simd, hi)),
         }
     }
 
@@ -68,9 +69,7 @@ where
 
     #[inline(always)]
     fn add(self, sum: V, x: V) -> V {
-        // Indices stay below 16, where all platforms agree.
-        sum ^ self.lo.swizzle_dyn_within_blocks(x & 0x0f)
-            ^ self.hi.swizzle_dyn_within_blocks(x >> 4)
+        sum ^ shuffle::product(x, self.lo, self.hi)
     }
 
     #[inline(always)]
@@ -79,45 +78,42 @@ where
     }
 }
 
-/// Tables for each scalar, given the products of scalars with each bit of a
-/// byte.
-fn nibble_tables(
-    scalars: &[u8],
-    bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
-) -> Vec<Nibbles<[u8; BLOCK]>> {
-    let mut tables = Vec::with_capacity(scalars.len());
-    for scalars in scalars.chunks(BATCH) {
-        let mut batch = [0; BATCH];
-        batch[..scalars.len()].copy_from_slice(scalars);
-        let bits = bits(batch);
-        let (low, high) = bits.split_at(4);
-        tables.extend((0..scalars.len()).map(|i| Nibbles {
-            lo: span(low, i),
-            hi: span(high, i),
-        }));
-    }
-    tables
-}
-
-/// All 16 XOR combinations of the products of scalar `i`, ordered by index
-/// bits.
+/// Adds to `acc` the product of `a` with the scalar of `m`, in vectors `V`,
+/// which `acc` fills at least once.
+///
+/// If the length is not a multiple of theirs, the last vector overlaps the one
+/// before, rather than a copy of the rest as in [`shuffle`]. It gets its sum
+/// before any store, so that no load waits for one, and overlapping bytes get
+/// the same sum twice.
+///
+/// The kernels with single products, `pmull` and `gfni`, share it.
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"),
+    not(kani)
+))]
 #[inline(always)]
-fn span(products: &[[u8; BATCH]], i: usize) -> [u8; BLOCK] {
-    let mut table = [0; BLOCK];
-    for (k, products) in products.iter().enumerate() {
-        for (index, x) in table.iter_mut().enumerate() {
-            *x ^= products[i] & bit_mask(index as u8 >> k);
-        }
+pub(super) fn add_overlapping<S, V, M>(simd: S, acc: &mut [u8], a: &[u8], m: M)
+where
+    S: Simd,
+    V: SimdInt<S, Element = u8>,
+    M: Multiplier<S, V, Sum = V>,
+{
+    let len = acc.len();
+    let start = len - V::LEN;
+    // Not `bool::then`, whose closure would not get the target features.
+    let last = if len.is_multiple_of(V::LEN) {
+        None
+    } else {
+        let x = V::from_slice(simd, &a[start..]);
+        Some(m.add(V::from_slice(simd, &acc[start..]), x))
+    };
+    for (r, x) in acc.chunks_exact_mut(V::LEN).zip(a.chunks_exact(V::LEN)) {
+        let x = V::from_slice(simd, x);
+        m.add(V::from_slice(simd, r), x).store_slice(r);
     }
-    table
-}
-
-#[inline(always)]
-fn level() -> Level {
-    #[cfg(feature = "std")]
-    return Level::new();
-    #[cfg(not(feature = "std"))]
-    Level::baseline()
+    if let Some(last) = last {
+        last.store_slice(&mut acc[start..]);
+    }
 }
 
 /// Adds to each vector of `len` bytes in `accs` the products of the vectors in
@@ -129,7 +125,7 @@ fn level() -> Level {
 ///
 /// Copies of the scalars are not wiped, so they must be public.
 #[inline(always)]
-pub(in crate::field) fn mul_add_rows<'a>(
+pub(super) fn mul_add_rows<'a>(
     accs: &mut [u8],
     len: usize,
     rows: impl Iterator<Item = &'a [u8]>,
@@ -139,29 +135,7 @@ pub(in crate::field) fn mul_add_rows<'a>(
     if !(BLOCK..=MAX_SUMS * BLOCK).contains(&len) {
         return false;
     }
-    let level = level();
-    #[cfg(target_arch = "aarch64")]
-    if let Some(simd) = level.as_neon() {
-        run_nibbles(simd, accs, len, rows, scalars, bits);
-        return true;
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if let Some(simd) = level.as_avx2() {
-            run_nibbles(simd, accs, len, rows, scalars, bits);
-            return true;
-        }
-        if let Some(simd) = level.as_sse4_2() {
-            run_nibbles(simd, accs, len, rows, scalars, bits);
-            return true;
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some(simd) = level.as_wasm_simd128() {
-        run_nibbles(simd, accs, len, rows, scalars, bits);
-        return true;
-    }
-    false
+    with_constant_time_shuffle!(|simd| run_nibbles(simd, accs, len, rows, scalars, bits))
 }
 
 #[inline(always)]
@@ -173,7 +147,8 @@ fn run_nibbles<'a, S: Simd>(
     scalars: &[u8],
     bits: impl Fn([u8; BATCH]) -> [[u8; BATCH]; 8],
 ) {
-    let tables = nibble_tables(scalars, bits);
+    let mut tables = vec![Table::default(); scalars.len()];
+    shuffle::store_all_tables(simd, &mut tables, scalars, bits);
     if len >= S::u8s::LEN {
         run::<S, S::u8s, Nibbles<_>>(simd, accs, len, rows, &tables);
     } else {
@@ -251,6 +226,7 @@ mod proofs {
     use fearless_simd::Fallback;
 
     use super::*;
+    use crate::field::bit_mask;
 
     /// Vectors per row.
     const COUNT: usize = 2;
@@ -266,13 +242,12 @@ mod proofs {
     fn nibble_tables_multiply() {
         let products: [[u8; BATCH]; 8] = kani::any();
         let i = any_below(BATCH);
-        let (low, high) = products.split_at(4);
-        let prepared = Nibbles {
-            lo: span(low, i),
-            hi: span(high, i),
-        };
-
         let simd = Fallback::new();
+        let [(lo, hi)] = shuffle::tables::<_, 1>(simd, &products, i);
+        let mut prepared = Table::default();
+        lo.store_slice(&mut prepared[0]);
+        hi.store_slice(&mut prepared[1]);
+
         let (sum, x): ([u8; BLOCK], [u8; BLOCK]) = (kani::any(), kani::any());
         let scalar = Nibbles::<u8x16<Fallback>>::load(simd, &prepared);
         let mut got = [0; BLOCK];
