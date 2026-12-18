@@ -1,6 +1,6 @@
 use super::{
     BinaryField, bit_mask, check_strided, check_triangle, inverses, lookup, multiples,
-    multiples_of_each, quadratic_form, simd, triangle_by_rows,
+    multiples_of_each, simd, triangle_by_rows,
 };
 
 /// GF(16) = GF(2)\[x\] / (x^4 + x + 1), two elements per byte.
@@ -24,12 +24,8 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
         assert_eq!(acc.len(), a.len());
-        let accelerated = acc.len() > Self::BITSLICED_MAX_LEN
-            && (simd::gfni::mul_add::<Self>(acc, a, scalar)
-                || simd::mul_add(acc, a, || {
-                    let [a, b, c, d] = multiples(scalar, Self::double);
-                    [a, b, c, d, a << 4, b << 4, c << 4, d << 4]
-                }));
+        let accelerated =
+            acc.len() > Self::BITSLICED_MAX_LEN && simd::mul_add::<Self>(acc, a, scalar);
         if !accelerated {
             Self::mul_add_bitsliced(acc, a, scalar);
         }
@@ -38,9 +34,7 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) {
         assert_eq!(a.len(), acc.len() * scalars.len());
-        let accelerated = simd::gfni::mul_add_many::<Self>(acc, a, scalars)
-            || simd::mul_add_many(acc, a, scalars, Self::bit_products);
-        if !accelerated {
+        if !simd::mul_add_many::<Self>(acc, a, scalars) {
             for (a, &scalar) in a.chunks_exact(acc.len().max(1)).zip(scalars) {
                 Self::mul_add_bitsliced(acc, a, scalar);
             }
@@ -50,27 +44,20 @@ impl BinaryField for Gf16 {
     #[inline]
     fn mul_add_triangle(accs: &mut [u8], a: &[u8], scalars: &[u8]) {
         check_triangle(accs.len(), a, scalars);
-        if !simd::gfni::mul_add_triangle::<Self>(accs, a, scalars)
-            && !simd::mul_add_triangle(accs, a, scalars, Self::bit_products)
-        {
+        if !simd::mul_add_triangle::<Self>(accs, a, scalars) {
             triangle_by_rows::<Self>(accs, a, scalars);
         }
     }
 
     #[inline]
     fn mul_add_quadratic_form(acc: &mut [u8], a: &[u8], x: &[u8]) {
-        quadratic_form::<Self>(acc, a, x, |a_x| {
-            simd::gfni::mul_add_triangle::<Self>(a_x, a, x)
-                || simd::mul_add_triangle(a_x, a, x, Self::bit_products)
-        });
+        simd::mul_add_quadratic_form::<Self>(acc, a, x);
     }
 
     #[inline]
     fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) {
         check_strided(accs, stride, a, scalars);
-        if !simd::gfni::mul_add_each::<Self>(accs, stride, a, scalars)
-            && !simd::mul_add_each(accs, stride, a, scalars, Self::bit_products)
-        {
+        if !simd::mul_add_each::<Self>(accs, stride, a, scalars) {
             for (acc, &scalar) in accs.chunks_mut(stride).zip(scalars) {
                 Self::mul_add_bitsliced(&mut acc[..a.len()], a, scalar);
             }
@@ -84,11 +71,30 @@ impl BinaryField for Gf16 {
         rows: impl Iterator<Item = &'a [u8]>,
         scalars: &[u8],
     ) -> bool {
-        // Table lookups decline the same lengths as GFNI.
-        if simd::gfni::available() {
-            return simd::gfni::mul_add_rows::<Self>(accs, len, rows, scalars);
+        simd::mul_add_rows::<Self>(accs, len, rows, scalars)
+    }
+}
+
+impl simd::Field for Gf16 {
+    const PMULL: bool = false;
+
+    #[inline(always)]
+    fn bit_products(scalar: u8) -> [u8; 8] {
+        let [a, b, c, d] = multiples(scalar, Self::double);
+        [a, b, c, d, a << 4, b << 4, c << 4, d << 4]
+    }
+
+    #[inline(always)]
+    fn bit_products_of_each<const N: usize>(scalars: [u8; N]) -> [[u8; N]; 8] {
+        // Shift for the high nibble, which is a separate element.
+        let mut bits: [_; 8] = multiples_of_each(scalars, Self::double);
+        let (low, high) = bits.split_at_mut(4);
+        for (high, low) in high.iter_mut().zip(low) {
+            for (high, &mut low) in high.iter_mut().zip(low) {
+                *high = low << 4;
+            }
         }
-        simd::mul_add_rows(accs, len, rows, scalars, Self::bit_products)
+        bits
     }
 }
 
@@ -109,20 +115,6 @@ impl Gf16 {
                 *r ^= ((x >> k) & 0x11).wrapping_mul(mk);
             }
         }
-    }
-
-    /// Products of each scalar with each bit of a byte.
-    #[inline(always)]
-    fn bit_products<const N: usize>(scalars: [u8; N]) -> [[u8; N]; 8] {
-        // Shift for the high nibble, which is a separate element.
-        let mut bits: [_; 8] = multiples_of_each(scalars, Self::double);
-        let (low, high) = bits.split_at_mut(4);
-        for (high, low) in high.iter_mut().zip(low) {
-            for (high, &mut low) in high.iter_mut().zip(low) {
-                *high = low << 4;
-            }
-        }
-        bits
     }
 
     /// Multiplies by `x`.

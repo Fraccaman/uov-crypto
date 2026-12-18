@@ -11,7 +11,7 @@
 //! fearless_simd enables GFNI only with its `Avx512` level, which requires the
 //! AVX-512 extensions of Ice Lake as well: Intel Xeon from Ice Lake on and AMD
 //! Zen 4 and later have it. CPUs with GFNI but not AVX-512, such as Intel Alder
-//! Lake and Raptor Lake, keep the table lookups of the parent module.
+//! Lake and Raptor Lake, keep the table lookups of the sibling module `shuffle`.
 //!
 //! Vectors are 256 bits wide where values are summed in registers: on Ice Lake
 //! and Zen 4, 512-bit GFNI runs at half the rate of 256-bit, so it gains
@@ -22,15 +22,15 @@
 //!
 //! AVX-512 masked loads and stores would avoid overlapping tails, but take raw
 //! pointers, so they are unsafe; the last vector of a run overlaps the one
-//! before instead, as in the sibling module `pmull`.
+//! before instead, as in [`rows::add_overlapping`], which `pmull` uses too.
 //!
 //! GF2P8MULB and GF2P8AFFINEQB are on Intel's list of instructions with data
 //! operand independent timing (DOIT), as are the loads, broadcasts, XORs and
 //! constant shifts around them:
 //! <https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/resources/data-operand-independent-timing-instructions.html>.
 //! From Ice Lake on, Intel guarantees that timing only in its DOITM mode, which
-//! is off by default; this holds for the table lookups of the parent module
-//! too. AMD publishes no such list.
+//! is off by default; this holds for the table lookups of `shuffle` too. AMD
+//! publishes no such list.
 
 use alloc::vec::Vec;
 #[cfg(target_arch = "x86")]
@@ -47,16 +47,13 @@ use core::arch::x86_64::{
 };
 use core::marker::PhantomData;
 
-use fearless_simd::{Avx512, Level, Simd, SimdBase, SimdInt, SimdInto, u8x16, u8x32, u8x64};
+use fearless_simd::{Avx512, Simd, SimdBase, SimdInt, SimdInto, u8x16, u8x32, u8x64};
 
 use super::{
-    affine,
+    BLOCK, affine, level,
     rows::{self, Multiplier},
 };
 use crate::field::{Gf16, Gf256};
-
-/// Bytes in the narrowest vector.
-const BLOCK: usize = 16;
 
 /// Vectors of an accumulator that are summed in registers at a time.
 const SUMS: usize = 8;
@@ -188,17 +185,9 @@ fn broadcast<F: Gfni, V: Lanes>(simd: Avx512, scalar: u8) -> V {
     V::broadcast(simd, F::operand(scalar))
 }
 
-#[inline(always)]
-fn level() -> Level {
-    #[cfg(feature = "std")]
-    return Level::new();
-    #[cfg(not(feature = "std"))]
-    Level::baseline()
-}
-
 /// Whether the kernels here run, rather than decline every input.
 #[inline(always)]
-pub(in crate::field) fn available() -> bool {
+pub(super) fn available() -> bool {
     level().as_avx512().is_some()
 }
 
@@ -207,7 +196,7 @@ pub(in crate::field) fn available() -> bool {
 /// Returns `false`, leaving `acc` unchanged, without GFNI or if `acc` is
 /// shorter than a vector.
 #[inline(always)]
-pub(in crate::field) fn mul_add<F: Gfni>(acc: &mut [u8], a: &[u8], scalar: u8) -> bool {
+pub(super) fn mul_add<F: Gfni>(acc: &mut [u8], a: &[u8], scalar: u8) -> bool {
     if acc.len() < BLOCK {
         return false;
     }
@@ -229,7 +218,7 @@ pub(in crate::field) fn mul_add<F: Gfni>(acc: &mut [u8], a: &[u8], scalar: u8) -
 ///
 /// Returns `false` under the same conditions as [`mul_add`], for `a`.
 #[inline(always)]
-pub(in crate::field) fn mul_add_each<F: Gfni>(
+pub(super) fn mul_add_each<F: Gfni>(
     accs: &mut [u8],
     stride: usize,
     a: &[u8],
@@ -257,34 +246,19 @@ pub(in crate::field) fn mul_add_each<F: Gfni>(
 fn stream<F: Gfni>(avx512: Avx512, acc: &mut [u8], a: &[u8], scalar: u8) {
     let len = acc.len();
     if len >= u8x64::<Avx512>::LEN {
-        add_product::<F, u8x64<_>>(avx512, acc, a, broadcast::<F, _>(avx512, scalar));
+        add_product::<F, u8x64<_>>(avx512, acc, a, scalar);
     } else if len >= u8x32::<Avx512>::LEN {
-        add_product::<F, u8x32<_>>(avx512, acc, a, broadcast::<F, _>(avx512, scalar));
+        add_product::<F, u8x32<_>>(avx512, acc, a, scalar);
     } else {
-        add_product::<F, u8x16<_>>(avx512, acc, a, broadcast::<F, _>(avx512, scalar));
+        add_product::<F, u8x16<_>>(avx512, acc, a, scalar);
     }
 }
 
-/// Adds to `acc`, which is at least a vector long, the product of `a` with the
-/// scalar whose operand is `k`.
+/// [`mul_add`] in vectors `V`, which `acc` fills at least once.
 #[inline(always)]
-fn add_product<F: Gfni, V: Lanes>(simd: Avx512, acc: &mut [u8], a: &[u8], k: V) {
-    let len = acc.len();
-    // A last vector that overlaps the one before. It gets its sum before any
-    // store, so that no load waits for one, and overlapping bytes get the same
-    // sum twice.
-    let start = len - V::LEN;
-    // Not `bool::then`, whose closure would not get the target features.
-    let x = V::from_slice(simd, &a[start..]);
-    let last = V::from_slice(simd, &acc[start..]) ^ product::<F, V>(x, k);
-    let overlaps = !len.is_multiple_of(V::LEN);
-    for (r, x) in acc.chunks_exact_mut(V::LEN).zip(a.chunks_exact(V::LEN)) {
-        let x = V::from_slice(simd, x);
-        (V::from_slice(simd, r) ^ product::<F, V>(x, k)).store_slice(r);
-    }
-    if overlaps {
-        last.store_slice(&mut acc[start..]);
-    }
+fn add_product<F: Gfni, V: Lanes>(simd: Avx512, acc: &mut [u8], a: &[u8], scalar: u8) {
+    let m = Product::<F, V>::load(simd, &F::operand(scalar));
+    rows::add_overlapping(simd, acc, a, m);
 }
 
 /// Adds to `acc` the product of each vector in `a` with its scalar.
@@ -292,7 +266,7 @@ fn add_product<F: Gfni, V: Lanes>(simd: Avx512, acc: &mut [u8], a: &[u8], k: V) 
 /// Returns `false`, leaving `acc` unchanged, without GFNI or if `acc` is
 /// shorter than a vector.
 #[inline(always)]
-pub(in crate::field) fn mul_add_many<F: Gfni>(acc: &mut [u8], a: &[u8], scalars: &[u8]) -> bool {
+pub(super) fn mul_add_many<F: Gfni>(acc: &mut [u8], a: &[u8], scalars: &[u8]) -> bool {
     if acc.len() < BLOCK {
         return false;
     }
@@ -312,11 +286,7 @@ pub(in crate::field) fn mul_add_many<F: Gfni>(acc: &mut [u8], a: &[u8], scalars:
 /// Returns `false` under the same conditions as [`mul_add_many`], for the
 /// vectors of `accs`.
 #[inline(always)]
-pub(in crate::field) fn mul_add_triangle<F: Gfni>(
-    accs: &mut [u8],
-    mut a: &[u8],
-    scalars: &[u8],
-) -> bool {
+pub(super) fn mul_add_triangle<F: Gfni>(accs: &mut [u8], mut a: &[u8], scalars: &[u8]) -> bool {
     let len = accs.len().checked_div(scalars.len()).unwrap_or(0);
     if len < BLOCK {
         return false;
@@ -468,7 +438,7 @@ impl<F: Gfni, V: Lanes> Multiplier<Avx512, V> for Product<F, V> {
 ///
 /// Copies of the scalars are not wiped, so they must be public.
 #[inline(always)]
-pub(in crate::field) fn mul_add_rows<'a, F: Gfni>(
+pub(super) fn mul_add_rows<'a, F: Gfni>(
     accs: &mut [u8],
     len: usize,
     rows: impl Iterator<Item = &'a [u8]>,

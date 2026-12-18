@@ -4,10 +4,10 @@
 //! running time of UOV. To accelerate them, implement the trait for your own
 //! type and use it as [`Params::Field`](crate::Params::Field).
 //!
-//! With the `simd` feature, [`Gf16`] and [`Gf256`] use NEON, SSE4.2 or AVX2
-//! where available. On AArch64, [`Gf256`] sums carry-less products (PMULL)
-//! where it multiplies a vector by several scalars. On x86 with AVX-512 and
-//! GFNI, both multiply with GFNI instead of table lookups.
+//! With the `simd` feature, [`Gf16`] and [`Gf256`] use NEON, SSE4.2, AVX2 or
+//! WebAssembly SIMD 128 where available. On AArch64, [`Gf256`] sums carry-less
+//! products (PMULL) where it multiplies a vector by several scalars. On x86
+//! with AVX-512 and GFNI, both multiply with GFNI instead of table lookups.
 
 mod gf16;
 mod gf256;
@@ -21,6 +21,7 @@ use core::hint::black_box;
 use crate::secret::SecretBytes;
 
 pub(crate) use self::packed::{add, add_at, add_run, get, pack, packed_len, unpack};
+pub(crate) use self::simd::CARRY_LESS;
 pub use self::{gf16::Gf16, gf256::Gf256};
 
 /// The field GF(2^[`BITS`](Self::BITS)), with elements in the low bits of a
@@ -140,11 +141,6 @@ pub trait BinaryField: 'static {
         false
     }
 }
-
-/// Whether [`Gf256`] multiplies with carry-less products, rather than table
-/// lookups, in [`BinaryField::mul_add_rows`]. GFNI, which x86 detects at run
-/// time, does not count.
-pub(crate) const CARRY_LESS: bool = simd::pmull::SUPPORTED;
 
 /// Adds the `rows` whose mask is `0xff`, rather than 0, to `acc`. Rows are as
 /// long as `acc`, which is a multiple of 16 bytes.

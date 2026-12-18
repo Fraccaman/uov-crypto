@@ -7,9 +7,8 @@
 //! lookups, a scalar needs no preparation beyond a broadcast.
 //!
 //! Where a sum has a single product, as in [`mul_add`] and [`mul_add_each`],
-//! its reduction costs more than the table lookups of the parent module, so
-//! those keep the lookups, and only build their tables with carry-less
-//! products.
+//! its reduction costs more than the table lookups of [`shuffle`], so those
+//! keep the lookups, and only build their tables with carry-less products.
 //!
 //! Every instruction here, PMULL included, is one that ARM lists as taking a
 //! time independent of its data (FEAT_DIT).
@@ -21,19 +20,17 @@ use core::arch::aarch64::{
     vuzp2q_u8, vzip1q_u8, vzip2q_u8,
 };
 
-use fearless_simd::{Level, Neon, Simd, SimdBase, SimdInto, u8x16};
+use fearless_simd::{Neon, Simd, SimdBase, SimdInto, u8x16};
 
 use super::{
-    rows::{self, Multiplier},
+    BLOCK, level,
+    rows::{self, Multiplier, Nibbles},
     shuffle,
 };
 
 /// Whether the kernels here exist. They do on aarch64, which has NEON, and so
-/// replace the table lookups of the parent module for GF(256).
-pub(in crate::field) const SUPPORTED: bool = true;
-
-/// Bytes in a vector.
-const BLOCK: usize = 16;
+/// replace the table lookups of [`shuffle`] and [`rows`] for GF(256).
+pub(super) const SUPPORTED: bool = true;
 
 /// Vectors of an accumulator that are summed in registers at a time. A sum
 /// takes two of the 32 registers.
@@ -121,20 +118,12 @@ fn broadcast(neon: Neon, scalar: u8) -> uint8x16_t {
     u8x16::splat(neon, scalar).into()
 }
 
-#[inline(always)]
-fn level() -> Level {
-    #[cfg(feature = "std")]
-    return Level::new();
-    #[cfg(not(feature = "std"))]
-    Level::baseline()
-}
-
 /// Adds to `acc` the product of each vector in `a` with its scalar.
 ///
 /// Returns `false`, leaving `acc` unchanged, without NEON or if `acc` is
 /// shorter than a vector.
 #[inline(always)]
-pub(in crate::field) fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) -> bool {
+pub(super) fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) -> bool {
     if acc.len() < BLOCK {
         return false;
     }
@@ -151,7 +140,7 @@ pub(in crate::field) fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) -
 /// Returns `false` under the same conditions as [`mul_add_many`], for the
 /// vectors of `accs`.
 #[inline(always)]
-pub(in crate::field) fn mul_add_triangle(accs: &mut [u8], mut a: &[u8], scalars: &[u8]) -> bool {
+pub(super) fn mul_add_triangle(accs: &mut [u8], mut a: &[u8], scalars: &[u8]) -> bool {
     let len = accs.len().checked_div(scalars.len()).unwrap_or(0);
     if len < BLOCK {
         return false;
@@ -237,7 +226,7 @@ fn sum_columns<const W: usize>(
 ///
 /// Returns `false`, leaving `acc` unchanged, without NEON.
 #[inline(always)]
-pub(in crate::field) fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) -> bool {
+pub(super) fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) -> bool {
     let Some(neon) = level().as_neon() else {
         return false;
     };
@@ -248,25 +237,8 @@ pub(in crate::field) fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) -> bool {
             let len = acc.len();
             if len < BLOCK {
                 shuffle::add_product(neon, acc, a, lo, hi);
-                return;
-            }
-            // A last block that overlaps the one before, rather than a copy of
-            // the rest, as the parent module has. It gets its sum before any
-            // store, so that no load waits for one, and overlapping bytes get
-            // the same sum twice.
-            let start = len - BLOCK;
-            let last = (!len.is_multiple_of(BLOCK)).then(|| {
-                let x = u8x16::from_slice(neon, &a[start..]);
-                u8x16::from_slice(neon, &acc[start..]) ^ shuffle::product(x, lo, hi)
-            });
-            let (acc_blocks, _) = acc.as_chunks_mut::<BLOCK>();
-            let (a_blocks, _) = a.as_chunks::<BLOCK>();
-            for (r, x) in acc_blocks.iter_mut().zip(a_blocks) {
-                let x = u8x16::from_slice(neon, x);
-                (u8x16::from_slice(neon, r) ^ shuffle::product(x, lo, hi)).store_slice(r);
-            }
-            if let Some(last) = last {
-                last.store_slice(&mut acc[start..]);
+            } else {
+                rows::add_overlapping::<_, u8x16<_>, _>(neon, acc, a, Nibbles { lo, hi });
             }
         },
     );
@@ -281,12 +253,7 @@ pub(in crate::field) fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) -> bool {
 ///
 /// Returns `false`, leaving `accs` unchanged, without NEON.
 #[inline(always)]
-pub(in crate::field) fn mul_add_each(
-    accs: &mut [u8],
-    stride: usize,
-    a: &[u8],
-    scalars: &[u8],
-) -> bool {
+pub(super) fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[u8]) -> bool {
     let Some(neon) = level().as_neon() else {
         return false;
     };
@@ -383,7 +350,7 @@ impl Multiplier<Neon, u8x16<Neon>> for Pmull {
 ///
 /// Copies of the scalars are not wiped, so they must be public.
 #[inline(always)]
-pub(in crate::field) fn mul_add_rows<'a>(
+pub(super) fn mul_add_rows<'a>(
     accs: &mut [u8],
     len: usize,
     rows: impl Iterator<Item = &'a [u8]>,
