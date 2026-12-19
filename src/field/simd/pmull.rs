@@ -13,18 +13,19 @@
 //! Every instruction here, PMULL included, is one that ARM lists as taking a
 //! time independent of its data (FEAT_DIT).
 
-use alloc::vec::Vec;
 use core::arch::aarch64::{
-    uint8x16_t, vdupq_n_p8, vdupq_n_u8, veorq_u8, vget_low_p8, vmull_high_p8, vmull_p8, vmulq_p8,
-    vreinterpretq_p8_u8, vreinterpretq_u8_p8, vreinterpretq_u8_p16, vshrq_n_u8, vuzp1q_u8,
-    vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+    uint8x16_t, uint16x8_t, vdupq_n_p8, vdupq_n_u16, vdupq_n_u32, veorq_u8, veorq_u16, vget_low_p8,
+    vmull_high_p8, vmull_p8, vmulq_p8, vqtbl1q_u8, vreinterpretq_p8_u8, vreinterpretq_u8_p8,
+    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_p16, vshrq_n_u8, vuzp1q_u8,
+    vuzp2q_u8,
 };
+use core::hint::black_box;
 
 use fearless_simd::{Neon, Simd, SimdBase, SimdInto, u8x16};
 
 use super::{
     BLOCK, level,
-    rows::{self, Multiplier, Nibbles},
+    rows::{self, Nibbles},
     shuffle,
 };
 
@@ -44,19 +45,19 @@ const EACH_GROUP: usize = 8;
 /// endian.
 #[derive(Clone, Copy)]
 struct Wide {
-    lo: uint8x16_t,
-    hi: uint8x16_t,
+    lo: uint16x8_t,
+    hi: uint16x8_t,
     neon: Neon,
 }
 
 fearless_simd::kernel!(
-    /// The 16-bit polynomials of the bytes of `x`.
+    /// The empty sum.
     #[inline]
-    fn widen(neon: Neon, x: uint8x16_t) -> Wide {
-        let zero = vdupq_n_u8(0);
+    fn zero(neon: Neon) -> Wide {
+        let zero = vdupq_n_u16(0);
         Wide {
-            lo: vzip1q_u8(x, zero),
-            hi: vzip2q_u8(x, zero),
+            lo: zero,
+            hi: zero,
             neon,
         }
     }
@@ -70,8 +71,8 @@ fearless_simd::kernel!(
         let lo = vmull_p8(vget_low_p8(x), vget_low_p8(k));
         let hi = vmull_high_p8(x, k);
         Wide {
-            lo: veorq_u8(sum.lo, vreinterpretq_u8_p16(lo)),
-            hi: veorq_u8(sum.hi, vreinterpretq_u8_p16(hi)),
+            lo: veorq_u16(sum.lo, vreinterpretq_u16_p16(lo)),
+            hi: veorq_u16(sum.hi, vreinterpretq_u16_p16(hi)),
             neon,
         }
     }
@@ -88,7 +89,8 @@ fearless_simd::kernel!(
     #[inline]
     fn reduce(neon: Neon, sum: Wide) -> uint8x16_t {
         let _ = neon;
-        let (l, h) = (vuzp1q_u8(sum.lo, sum.hi), vuzp2q_u8(sum.lo, sum.hi));
+        let (lo, hi) = (vreinterpretq_u8_u16(sum.lo), vreinterpretq_u8_u16(sum.hi));
+        let (l, h) = (vuzp1q_u8(lo, hi), vuzp2q_u8(lo, hi));
         let h = veorq_u8(veorq_u8(h, vshrq_n_u8::<4>(h)), vshrq_n_u8::<5>(h));
         let h = vmulq_p8(vreinterpretq_p8_u8(h), vdupq_n_p8(0x1b));
         veorq_u8(l, vreinterpretq_u8_p8(h))
@@ -98,7 +100,7 @@ fearless_simd::kernel!(
 impl Wide {
     #[inline(always)]
     fn zero(neon: Neon) -> Self {
-        widen(neon, u8x16::splat(neon, 0).into())
+        zero(neon)
     }
 
     #[inline(always)]
@@ -118,6 +120,42 @@ fn broadcast(neon: Neon, scalar: u8) -> uint8x16_t {
     u8x16::splat(neon, scalar).into()
 }
 
+/// For each of four bytes, the indices that copy it to a whole vector.
+type Lanes = [uint8x16_t; 4];
+
+/// The [`Lanes`], whose values LLVM cannot see.
+///
+/// If it knew that the halves of a broadcast scalar are equal, it could move
+/// the high half of each vector for PMULL rather than use PMULL2, depending on
+/// the number of codegen units. Nothing but speed relies on this.
+#[inline(always)]
+fn lanes(neon: Neon) -> Lanes {
+    static LANES: [[u8; BLOCK]; 4] = [[0; BLOCK], [1; BLOCK], [2; BLOCK], [3; BLOCK]];
+    let [a, b, c, d] = black_box(&LANES);
+    [
+        u8x16::from_slice(neon, a).into(),
+        u8x16::from_slice(neon, b).into(),
+        u8x16::from_slice(neon, c).into(),
+        u8x16::from_slice(neon, d).into(),
+    ]
+}
+
+fearless_simd::kernel!(
+    /// Four scalars, each broadcast with one of the [`lanes`].
+    #[inline]
+    fn broadcast_each(neon: Neon, scalars: [u8; 4], lanes: Lanes) -> [uint8x16_t; 4] {
+        let _ = neon;
+        let k = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(scalars)));
+        let [a, b, c, d] = lanes;
+        [
+            vqtbl1q_u8(k, a),
+            vqtbl1q_u8(k, b),
+            vqtbl1q_u8(k, c),
+            vqtbl1q_u8(k, d),
+        ]
+    }
+);
+
 /// Adds to `acc` the product of each vector in `a` with its scalar.
 ///
 /// Returns `false`, leaving `acc` unchanged, without NEON or if `acc` is
@@ -130,7 +168,7 @@ pub(super) fn mul_add_many(acc: &mut [u8], a: &[u8], scalars: &[u8]) -> bool {
     let Some(neon) = level().as_neon() else {
         return false;
     };
-    sum_rows(neon, acc, a, scalars);
+    sum_rows(neon, lanes(neon), acc, a, scalars);
     true
 }
 
@@ -148,10 +186,11 @@ pub(super) fn mul_add_triangle(accs: &mut [u8], mut a: &[u8], scalars: &[u8]) ->
     let Some(neon) = level().as_neon() else {
         return false;
     };
+    let lanes = lanes(neon);
     for (i, acc) in accs.chunks_exact_mut(len).enumerate() {
         let scalars = &scalars[i..];
         let (row, rest) = a.split_at(scalars.len() * len);
-        sum_rows(neon, acc, row, scalars);
+        sum_rows(neon, lanes, acc, row, scalars);
         a = rest;
     }
     true
@@ -160,29 +199,29 @@ pub(super) fn mul_add_triangle(accs: &mut [u8], mut a: &[u8], scalars: &[u8]) ->
 /// Adds to `acc` the product of each vector in `a` with its scalar. `acc` is
 /// at least a vector long.
 #[inline(always)]
-fn sum_rows(neon: Neon, acc: &mut [u8], a: &[u8], scalars: &[u8]) {
+fn sum_rows(neon: Neon, lanes: Lanes, acc: &mut [u8], a: &[u8], scalars: &[u8]) {
     let len = acc.len();
     let mut at = 0;
     while len - at > SUMS * BLOCK {
         // Leave at least one vector.
         if len - at >= (SUMS + 1) * BLOCK {
-            sum_columns::<SUMS>(neon, acc, a, at, SUMS * BLOCK, scalars);
+            sum_columns::<SUMS>(neon, lanes, acc, a, at, SUMS * BLOCK, scalars);
             at += SUMS * BLOCK;
         } else {
-            sum_columns::<{ SUMS - 1 }>(neon, acc, a, at, (SUMS - 1) * BLOCK, scalars);
+            sum_columns::<{ SUMS - 1 }>(neon, lanes, acc, a, at, (SUMS - 1) * BLOCK, scalars);
             at += (SUMS - 1) * BLOCK;
         }
     }
     let rest = len - at;
     match rest.div_ceil(BLOCK) {
-        1 => sum_columns::<1>(neon, acc, a, at, rest, scalars),
-        2 => sum_columns::<2>(neon, acc, a, at, rest, scalars),
-        3 => sum_columns::<3>(neon, acc, a, at, rest, scalars),
-        4 => sum_columns::<4>(neon, acc, a, at, rest, scalars),
-        5 => sum_columns::<5>(neon, acc, a, at, rest, scalars),
-        6 => sum_columns::<6>(neon, acc, a, at, rest, scalars),
-        7 => sum_columns::<7>(neon, acc, a, at, rest, scalars),
-        _ => sum_columns::<SUMS>(neon, acc, a, at, rest, scalars),
+        1 => sum_columns::<1>(neon, lanes, acc, a, at, rest, scalars),
+        2 => sum_columns::<2>(neon, lanes, acc, a, at, rest, scalars),
+        3 => sum_columns::<3>(neon, lanes, acc, a, at, rest, scalars),
+        4 => sum_columns::<4>(neon, lanes, acc, a, at, rest, scalars),
+        5 => sum_columns::<5>(neon, lanes, acc, a, at, rest, scalars),
+        6 => sum_columns::<6>(neon, lanes, acc, a, at, rest, scalars),
+        7 => sum_columns::<7>(neon, lanes, acc, a, at, rest, scalars),
+        _ => sum_columns::<SUMS>(neon, lanes, acc, a, at, rest, scalars),
     }
 }
 
@@ -191,6 +230,7 @@ fn sum_rows(neon: Neon, acc: &mut [u8], a: &[u8], scalars: &[u8]) {
 #[inline(always)]
 fn sum_columns<const W: usize>(
     neon: Neon,
+    lanes: Lanes,
     acc: &mut [u8],
     a: &[u8],
     at: usize,
@@ -199,27 +239,69 @@ fn sum_columns<const W: usize>(
 ) {
     let len = acc.len();
     let acc = &mut acc[at..][..width];
-    let start = |w| {
-        if w + 1 < W { w * BLOCK } else { width - BLOCK }
-    };
 
     let mut sums = [Wide::zero(neon); W];
-    for (a, &scalar) in a.chunks_exact(len).zip(scalars) {
+    let (groups, rest) = scalars.as_chunks::<4>();
+    let (a, a_rest) = a.split_at(groups.len() * 4 * len);
+    for (a, &scalars) in a.chunks_exact(4 * len).zip(groups) {
+        let [k0, k1, k2, k3] = broadcast_each(neon, scalars, lanes);
+        let (a, b) = a.split_at(2 * len);
+        add_pair(neon, &mut sums, a, at, width, [k0, k1]);
+        add_pair(neon, &mut sums, b, at, width, [k2, k3]);
+    }
+    for (a, &scalar) in a_rest.chunks_exact(len).zip(rest) {
         let a = &a[at..][..width];
         let k = broadcast(neon, scalar);
         for (w, sum) in sums.iter_mut().enumerate() {
-            *sum = sum.add(u8x16::from_slice(neon, &a[start(w)..][..BLOCK]), k);
+            *sum = sum.add(load::<W>(neon, a, w), k);
         }
     }
+
     // All loads precede all stores, so overlapping bytes get the same sum
     // twice.
     let mut out = [u8x16::splat(neon, 0); W];
-    for (w, (out, sum)) in out.iter_mut().zip(sums).enumerate() {
-        *out = u8x16::from_slice(neon, &acc[start(w)..][..BLOCK]) ^ sum.reduce();
+    // Not `zip`, whose iterators are not reliably inlined.
+    for (w, out) in out.iter_mut().enumerate() {
+        *out = load::<W>(neon, acc, w) ^ sums[w].reduce();
     }
     for (w, out) in out.iter().enumerate() {
-        out.store_slice(&mut acc[start(w)..][..BLOCK]);
+        out.store_slice(&mut acc[start::<W>(width, w)..][..BLOCK]);
     }
+}
+
+/// Adds the products of the two vectors in `a` with their scalars, which are
+/// broadcast, to `sums`, for the `width` bytes from `at` on.
+///
+/// LLVM adds two products to a sum with one EOR3 where SHA3 instructions are
+/// enabled at compile time, as for Apple targets.
+#[inline(always)]
+fn add_pair<const W: usize>(
+    neon: Neon,
+    sums: &mut [Wide; W],
+    a: &[u8],
+    at: usize,
+    width: usize,
+    [kx, ky]: [uint8x16_t; 2],
+) {
+    let (x, y) = a.split_at(a.len() / 2);
+    let (x, y) = (&x[at..][..width], &y[at..][..width]);
+    for (w, sum) in sums.iter_mut().enumerate() {
+        *sum = sum
+            .add(load::<W>(neon, x, w), kx)
+            .add(load::<W>(neon, y, w), ky);
+    }
+}
+
+/// Where vector `w` of the `W` that cover `width` bytes starts.
+#[inline(always)]
+fn start<const W: usize>(width: usize, w: usize) -> usize {
+    if w + 1 < W { w * BLOCK } else { width - BLOCK }
+}
+
+/// Vector `w` of the `W` that cover `a`.
+#[inline(always)]
+fn load<const W: usize>(neon: Neon, a: &[u8], w: usize) -> u8x16<Neon> {
+    u8x16::from_slice(neon, &a[start::<W>(a.len(), w)..][..BLOCK])
 }
 
 /// Adds to `acc` the product of `a` with `scalar`, with table lookups.
@@ -305,50 +387,17 @@ fearless_simd::kernel!(
     #[inline]
     fn reduce_short(neon: Neon, sum: Wide) -> uint8x16_t {
         let _ = neon;
-        let (l, h) = (vuzp1q_u8(sum.lo, sum.hi), vuzp2q_u8(sum.lo, sum.hi));
+        let (lo, hi) = (vreinterpretq_u8_u16(sum.lo), vreinterpretq_u8_u16(sum.hi));
+        let (l, h) = (vuzp1q_u8(lo, hi), vuzp2q_u8(lo, hi));
         let h = vmulq_p8(vreinterpretq_p8_u8(h), vdupq_n_p8(0x1b));
         veorq_u8(l, vreinterpretq_u8_p8(h))
     }
 );
 
-/// Multiplication by a scalar for [`rows::run`].
-#[derive(Clone, Copy)]
-struct Pmull(uint8x16_t);
-
-impl Multiplier<Neon, u8x16<Neon>> for Pmull {
-    /// The scalar in every byte. A broadcast from memory would show LLVM that
-    /// the halves are equal, and it would then extract the high half of each
-    /// vector for PMULL rather than use PMULL2.
-    type Prepared = [u8; BLOCK];
-    type Sum = Wide;
-
-    #[inline(always)]
-    fn load(simd: Neon, prepared: &[u8; BLOCK]) -> Self {
-        Self(u8x16::from_slice(simd, prepared).into())
-    }
-
-    #[inline(always)]
-    fn start(x: u8x16<Neon>) -> Wide {
-        widen(x.simd, x.into())
-    }
-
-    #[inline(always)]
-    fn add(self, sum: Wide, x: u8x16<Neon>) -> Wide {
-        sum.add(x, self.0)
-    }
-
-    #[inline(always)]
-    fn finish(sum: Wide) -> u8x16<Neon> {
-        sum.reduce()
-    }
-}
-
 /// [`rows::mul_add_rows`] for GF(256).
 ///
 /// Returns `false`, leaving `accs` unchanged, without NEON or if vectors do not
 /// fit in the registers.
-///
-/// Copies of the scalars are not wiped, so they must be public.
 #[inline(always)]
 pub(super) fn mul_add_rows<'a>(
     accs: &mut [u8],
@@ -362,8 +411,16 @@ pub(super) fn mul_add_rows<'a>(
     let Some(neon) = level().as_neon() else {
         return false;
     };
-    let scalars: Vec<[u8; BLOCK]> = scalars.iter().map(|&x| [x; BLOCK]).collect();
-    rows::run::<Neon, u8x16<Neon>, Pmull>(neon, accs, len, rows, &scalars);
+    let lanes = lanes(neon);
+    for (acc, row) in accs.chunks_exact_mut(len).zip(rows) {
+        sum_rows(
+            neon,
+            lanes,
+            acc,
+            row,
+            &scalars[scalars.len() - row.len() / len..],
+        );
+    }
     true
 }
 

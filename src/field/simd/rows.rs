@@ -1,5 +1,6 @@
 //! Products of rows of packed vectors with the same scalars, with table
-//! lookups or, through [`Multiplier`], the instructions of `pmull` and `gfni`.
+//! lookups or, through [`Multiplier`], the instructions of sibling modules, such
+//! as `gfni`. Only `pmull` has its own kernel.
 //!
 //! The scalars are prepared once for all rows, and the sum of a row stays in
 //! registers until it is complete.
@@ -18,8 +19,7 @@ use super::{
 pub(super) const MAX_SUMS: usize = 8;
 
 /// Multiplication by scalars that are prepared in advance: by table lookups
-/// here, and by carry-less products and GFNI in the sibling modules `pmull`
-/// and `gfni`.
+/// here, and by other instructions in sibling modules, such as `gfni`.
 pub(super) trait Multiplier<S: Simd, V>: Copy {
     /// A scalar in the form that is stored.
     type Prepared;
