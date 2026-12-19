@@ -1,5 +1,7 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "asm"), forbid(unsafe_code))]
+// One inline-assembly block in `field::simd::pmull` is exempt.
+#![cfg_attr(feature = "asm", deny(unsafe_code))]
 #![warn(missing_docs, rust_2018_idioms, unreachable_pub)]
 #![doc = include_str!("../README.md")]
 

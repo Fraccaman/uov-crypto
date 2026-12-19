@@ -33,17 +33,24 @@ jobs:
 
   lints:
     name: ${{ matrix.command.step }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.command.os }}
     strategy:
       fail-fast: false
       matrix:
         command:
           - step: Format
+            os: ubuntu-latest
             cmd: just fmt-check
             cache_key: fmt
           - step: Clippy
+            os: ubuntu-latest
             cmd: just clippy
             cache_key: clippy
+          # The NEON kernels, and the inline assembly of `asm`.
+          - step: Clippy (aarch64)
+            os: ubuntu-24.04-arm
+            cmd: just clippy
+            cache_key: clippy-aarch64
     steps:
       - uses: actions/checkout@v7
       - name: Set up Rust toolchain
@@ -73,9 +80,13 @@ jobs:
           - name: no-default-features
             os: ubuntu-latest
             args: --no-default-features
+          # With the inline assembly of `asm`, and without.
           - name: aarch64
             os: ubuntu-24.04-arm
             args: --all-features
+          - name: aarch64-default
+            os: ubuntu-24.04-arm
+            args: ""
           # Without `std`, only instruction sets enabled at compile time are
           # used. Otherwise, AVX2 would be detected.
           - name: sse4.2

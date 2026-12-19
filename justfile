@@ -15,9 +15,10 @@ fmt-check:
 taplo-check:
     taplo fmt --check
 
-# Lint all targets, with every feature and with none.
+# Lint all targets, with every feature, the default ones and none.
 clippy:
     cargo clippy --locked --all-targets --all-features -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
     cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
 # Run the tests; extra arguments go to cargo, e.g. `just test --all-features`.

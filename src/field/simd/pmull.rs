@@ -14,11 +14,12 @@
 //! time independent of its data (FEAT_DIT).
 
 use core::arch::aarch64::{
-    uint8x16_t, uint16x8_t, vdupq_n_p8, vdupq_n_u16, vdupq_n_u32, veorq_u8, veorq_u16, vget_low_p8,
-    vmull_high_p8, vmull_p8, vmulq_p8, vqtbl1q_u8, vreinterpretq_p8_u8, vreinterpretq_u8_p8,
-    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_p16, vshrq_n_u8, vuzp1q_u8,
-    vuzp2q_u8,
+    uint8x16_t, uint16x8_t, vdupq_n_p8, vdupq_n_u16, vdupq_n_u32, veorq_u8, veorq_u16, vmulq_p8,
+    vqtbl1q_u8, vreinterpretq_p8_u8, vreinterpretq_u8_p8, vreinterpretq_u8_u16,
+    vreinterpretq_u8_u32, vshrq_n_u8, vuzp1q_u8, vuzp2q_u8,
 };
+#[cfg(feature = "asm")]
+use core::arch::asm;
 use core::hint::black_box;
 
 use fearless_simd::{Neon, Simd, SimdBase, SimdInto, u8x16};
@@ -36,6 +37,11 @@ pub(super) const SUPPORTED: bool = true;
 /// Vectors of an accumulator that are summed in registers at a time. A sum
 /// takes two of the 32 registers.
 const SUMS: usize = 8;
+
+/// With `asm`, the most vectors whose sums are split in two, over alternating
+/// pairs of scalars. With products and additions fused, a few sums would
+/// otherwise wait for their previous addition. Unfused, splitting does not help.
+const MAX_SPLIT: usize = 4;
 
 /// Scalars that one vector is multiplied by per pass in [`mul_add_each`].
 const EACH_GROUP: usize = 8;
@@ -64,9 +70,24 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
+    /// Adds two sums.
+    #[inline]
+    fn merge(neon: Neon, a: Wide, b: Wide) -> Wide {
+        Wide {
+            lo: veorq_u16(a.lo, b.lo),
+            hi: veorq_u16(a.hi, b.hi),
+            neon,
+        }
+    }
+);
+
+#[cfg(not(feature = "asm"))]
+fearless_simd::kernel!(
     /// Adds the carry-less products of the bytes of `x` and `k` to `sum`.
     #[inline]
     fn add_product(neon: Neon, sum: Wide, x: uint8x16_t, k: uint8x16_t) -> Wide {
+        use core::arch::aarch64::{vget_low_p8, vmull_high_p8, vmull_p8, vreinterpretq_u16_p16};
+
         let (x, k) = (vreinterpretq_p8_u8(x), vreinterpretq_p8_u8(k));
         let lo = vmull_p8(vget_low_p8(x), vget_low_p8(k));
         let hi = vmull_high_p8(x, k);
@@ -75,6 +96,39 @@ fearless_simd::kernel!(
             hi: veorq_u16(sum.hi, vreinterpretq_u16_p16(hi)),
             neon,
         }
+    }
+);
+
+#[cfg(feature = "asm")]
+fearless_simd::kernel!(
+    /// Adds the carry-less products of the bytes of `x` and `k` to `sum`.
+    ///
+    /// Apple cores run PMULL and an EOR right after it as one operation if the
+    /// EOR overwrites the product. LLVM does not choose registers that way.
+    #[inline]
+    fn add_product(neon: Neon, sum: Wide, x: uint8x16_t, k: uint8x16_t) -> Wide {
+        let (lo, hi);
+        // SAFETY: the instructions are in NEON, whose support `neon` proves.
+        // They read and write only the operands, in registers: no memory, stack
+        // or flags. Outputs depend only on inputs.
+        #[allow(unsafe_code)]
+        unsafe {
+            asm!(
+                "pmull {lo:v}.8h, {x:v}.8b, {k:v}.8b",
+                "eor {lo:v}.16b, {lo:v}.16b, {sum_lo:v}.16b",
+                "pmull2 {hi:v}.8h, {x:v}.16b, {k:v}.16b",
+                "eor {hi:v}.16b, {hi:v}.16b, {sum_hi:v}.16b",
+                x = in(vreg) x,
+                k = in(vreg) k,
+                sum_lo = in(vreg) sum.lo,
+                sum_hi = in(vreg) sum.hi,
+                // Not `lateout`: both are written before the last input is read.
+                lo = out(vreg) lo,
+                hi = out(vreg) hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        Wide { lo, hi, neon }
     }
 );
 
@@ -106,6 +160,11 @@ impl Wide {
     #[inline(always)]
     fn add(self, x: u8x16<Neon>, k: uint8x16_t) -> Self {
         add_product(self.neon, self, x.into(), k)
+    }
+
+    #[inline(always)]
+    fn merge(self, other: Self) -> Self {
+        merge(self.neon, self, other)
     }
 
     #[inline(always)]
@@ -240,14 +299,20 @@ fn sum_columns<const W: usize>(
     let len = acc.len();
     let acc = &mut acc[at..][..width];
 
-    let mut sums = [Wide::zero(neon); W];
+    let mut sums = [[Wide::zero(neon); W]; 2];
+    let second = usize::from(cfg!(feature = "asm") && W <= MAX_SPLIT);
     let (groups, rest) = scalars.as_chunks::<4>();
     let (a, a_rest) = a.split_at(groups.len() * 4 * len);
     for (a, &scalars) in a.chunks_exact(4 * len).zip(groups) {
         let [k0, k1, k2, k3] = broadcast_each(neon, scalars, lanes);
         let (a, b) = a.split_at(2 * len);
-        add_pair(neon, &mut sums, a, at, width, [k0, k1]);
-        add_pair(neon, &mut sums, b, at, width, [k2, k3]);
+        add_pair(neon, &mut sums[0], a, at, width, [k0, k1]);
+        add_pair(neon, &mut sums[second], b, at, width, [k2, k3]);
+    }
+    // Not `zip` here and below, whose iterators are not reliably inlined.
+    let [mut sums, others] = sums;
+    for (w, sum) in sums.iter_mut().enumerate() {
+        *sum = sum.merge(others[w]);
     }
     for (a, &scalar) in a_rest.chunks_exact(len).zip(rest) {
         let a = &a[at..][..width];
@@ -260,7 +325,6 @@ fn sum_columns<const W: usize>(
     // All loads precede all stores, so overlapping bytes get the same sum
     // twice.
     let mut out = [u8x16::splat(neon, 0); W];
-    // Not `zip`, whose iterators are not reliably inlined.
     for (w, out) in out.iter_mut().enumerate() {
         *out = load::<W>(neon, acc, w) ^ sums[w].reduce();
     }
