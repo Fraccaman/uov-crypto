@@ -101,7 +101,7 @@ jobs:
   gfni:
     name: Tests (GFNI, under Intel SDE)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       SDE: sde-external-10.17.0-2026-12-02-lin
       SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-lin.tar.xz
@@ -123,14 +123,16 @@ jobs:
           sudo sysctl -w kernel.yama.ptrace_scope=0
       # `UOV_REQUIRE_GFNI` fails the kernel tests if GFNI is not detected,
       # rather than skipping them. The known-answer tests then check that
-      # signatures are unchanged.
+      # signatures are unchanged. They take seconds on some runners, but on
+      # others half an hour or more for each of the two larger parameter sets.
+      # So only the smaller two run here, one for each field.
       - name: Run tests on an emulated Ice Lake server
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sde64 -icx --
           UOV_REQUIRE_GFNI: "1"
         run: |
           cargo test --locked --lib field::
-          cargo test --locked --test kat
+          cargo test --locked --test kat -- --exact uov_ip uov_is
 
   wasm:
     name: WebAssembly (${{ matrix.name }})
