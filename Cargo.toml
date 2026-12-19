@@ -35,6 +35,8 @@ default = ["simd", "std"]
 simd = ["dep:fearless_simd", "fearless_simd/libm"]
 # With `simd`, run-time detection of instruction sets.
 std = ["fearless_simd?/std"]
+# GF(256) multiplication with inline assembly on AArch64, the only unsafe code.
+asm = ["simd"]
 # Multithreaded expansion of large keys.
 parallel = ["std", "dep:rayon"]
 

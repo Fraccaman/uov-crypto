@@ -7,8 +7,8 @@ Generic, modular [UOV] (Unbalanced Oil and Vinegar) signatures in safe Rust.
 - Optional [compressed public keys][compression], 3.4%–6.9% smaller, with the same signatures, signing and verification.
 - The field, dimensions, hash and public-key expander are all pluggable.
 - Implements the RustCrypto [`signature`] traits.
-- `no_std` without default features (requires `alloc`),
-  `#![forbid(unsafe_code)]`.
+- `no_std` without default features (requires `alloc`).
+- No `unsafe` code: `#![forbid(unsafe_code)]`, unless the `asm` feature is on.
 
 > **Warning:** This crate has not been audited. UOV is a candidate in NIST's
 > standardization process and its parameters may still change.
@@ -71,6 +71,12 @@ uov-crypto = { version = "0.1", default-features = false, features = ["simd"] }
   because `fearless_simd` enables GFNI only with its AVX-512 level. On
   WebAssembly, build with `-C target-feature=+simd128` to use SIMD 128.
 - `std`: with `simd`, also detects SSE4.2, AVX2 and AVX-512 with GFNI at run time on x86. Not needed on AArch64, where NEON is always on.
+- `asm`: on AArch64, adds carry-less products with inline assembly, in an order
+  and with registers that let Apple cores fuse each PMULL with the addition
+  after it. Signing and verification over GF(256) get faster; results do not
+  change. Its one `unsafe` block uses only registers, and `#![deny(unsafe_code)]`
+  covers the rest of the crate. Implies `simd`, and does nothing on other
+  architectures.
 - `parallel`: expands large signing keys, and derives their verifying keys, on several threads with [`rayon`]. Implies `std`.
 
 Work in `parallel` runs on the current `rayon` thread pool; use `ThreadPool::install` to limit the threads.
