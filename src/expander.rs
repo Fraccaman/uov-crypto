@@ -22,10 +22,9 @@ impl PublicExpander for Aes128Ctr {
     const SEED_LEN: usize = 16;
 
     fn expand(seed: &[u8], out: &mut [u8]) {
-        out.fill(0);
         ctr::Ctr32BE::<aes::Aes128>::new_from_slices(seed, &[0; 16])
             .expect("the seed is an AES-128 key")
-            .apply_keystream(out);
+            .write_keystream(out);
     }
 }
 
@@ -42,5 +41,38 @@ where
 
     fn expand(seed: &[u8], out: &mut [u8]) {
         X::default().chain(seed).finalize_xof().read(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
+    use alloc::{vec, vec::Vec};
+
+    use super::*;
+
+    #[test]
+    fn aes_output_is_the_keystream_whatever_the_buffer_held() {
+        let seed: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let aes = aes::Aes128::new(&seed.into());
+        for len in (0..=100).chain([(1 << 20) + 5]) {
+            let mut out = vec![0xa5; len];
+            Aes128Ctr::expand(&seed, &mut out);
+
+            let mut applied = vec![0; len];
+            ctr::Ctr32BE::<aes::Aes128>::new(&seed.into(), &[0; 16].into())
+                .apply_keystream(&mut applied);
+            assert!(out == applied, "{len} bytes");
+
+            let mut blocks: Vec<u8> = (0..len.div_ceil(16) as u128)
+                .flat_map(|counter| {
+                    let mut block = counter.to_be_bytes().into();
+                    aes.encrypt_block(&mut block);
+                    block
+                })
+                .collect();
+            blocks.truncate(len);
+            assert!(out == blocks, "{len} bytes");
+        }
     }
 }
