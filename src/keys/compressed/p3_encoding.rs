@@ -17,7 +17,8 @@ struct Run {
 }
 
 /// Visits the runs of `P3` in storage order. Each entry has at most two, the
-/// prescribed one first.
+/// prescribed one first. The rows without prescribed elements, which are most
+/// of `P3`, are a single run.
 ///
 /// A visitor, because an iterator with nested `flat_map`s is measurably
 /// slower.
@@ -33,7 +34,7 @@ fn for_each_run<P: Params>(mut visit: impl FnMut(Run)) {
         .collect();
 
     let mut start = 0;
-    for a in 0..m {
+    for a in 0..P::V.div_ceil(m).min(m) {
         for (b, &offset) in offsets.iter().enumerate().skip(a) {
             // Diagonal entries are quadratic in the unknown, so never
             // prescribed.
@@ -60,6 +61,13 @@ fn for_each_run<P: Params>(mut visit: impl FnMut(Run)) {
             }
             start += m;
         }
+    }
+    if start < P::P3_ELEMENTS {
+        visit(Run {
+            start,
+            len: P::P3_ELEMENTS - start,
+            target: None,
+        });
     }
 }
 
