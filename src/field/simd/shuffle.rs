@@ -367,7 +367,13 @@ pub(super) fn store_all_tables<S: Simd>(
 /// [`kernel_many`] for each vector of `len` bytes in `accs`, with a row of the
 /// triangle `a`.
 #[inline(always)]
-fn kernel_triangle<S: Simd>(simd: S, accs: &mut [u8], len: usize, mut a: &[u8], tables: &[Table]) {
+pub(super) fn kernel_triangle<S: Simd>(
+    simd: S,
+    accs: &mut [u8],
+    len: usize,
+    mut a: &[u8],
+    tables: &[Table],
+) {
     simd.vectorize(
         #[inline(always)]
         || {
@@ -383,7 +389,7 @@ fn kernel_triangle<S: Simd>(simd: S, accs: &mut [u8], len: usize, mut a: &[u8], 
 
 /// [`sum_rows`], compiled once for all fields.
 #[inline(always)]
-fn kernel_many<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], tables: &[Table]) {
+pub(super) fn kernel_many<S: Simd>(simd: S, acc: &mut [u8], a: &[u8], tables: &[Table]) {
     simd.vectorize(
         #[inline(always)]
         || sum_rows(simd, acc, a, tables),
