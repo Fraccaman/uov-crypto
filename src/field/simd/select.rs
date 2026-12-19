@@ -65,39 +65,41 @@ mod proofs {
 
     use super::*;
 
-    /// Checks two rows of `BLOCKS` blocks.
-    fn check_run<const BLOCKS: usize>() {
-        let before: [[u8; BLOCK]; BLOCKS] = kani::any();
-        let rows: [[[u8; BLOCK]; BLOCKS]; 2] = kani::any();
+    /// Checks two rows of `LEN` bytes.
+    ///
+    /// Rows are flat because Kani 0.68 misreads nested arrays through
+    /// `as_flattened` at a symbolic index.
+    fn check_run<const LEN: usize>() {
+        let before: [u8; LEN] = kani::any();
+        let rows: [[u8; LEN]; 2] = kani::any();
         let selected: [bool; 2] = kani::any();
 
         let mut after = before;
         let masks = selected.map(|s| if s { 0xff } else { 0 });
-        let flat_rows = rows.as_flattened().as_flattened();
-        run(Fallback::new(), after.as_flattened_mut(), flat_rows, &masks);
+        run(Fallback::new(), &mut after, rows.as_flattened(), &masks);
 
         let i: usize = kani::any();
-        kani::assume(i < BLOCK * BLOCKS);
-        let mut want = before.as_flattened()[i];
+        kani::assume(i < LEN);
+        let mut want = before[i];
         for (row, selected) in rows.iter().zip(selected) {
             if selected {
-                want ^= row.as_flattened()[i];
+                want ^= row[i];
             }
         }
-        assert_eq!(after.as_flattened()[i], want);
+        assert_eq!(after[i], want);
     }
 
     /// One block, the narrowest kernel.
     #[kani::proof]
     #[kani::unwind(17)]
     fn add_selected_kernel_adds_masked_rows() {
-        check_run::<1>();
+        check_run::<BLOCK>();
     }
 
     /// A full group, then a narrower kernel.
     #[kani::proof]
     #[kani::unwind(17)]
     fn add_selected_kernel_adds_masked_rows_in_groups() {
-        check_run::<{ GROUP + 1 }>();
+        check_run::<{ (GROUP + 1) * BLOCK }>();
     }
 }

@@ -40,9 +40,12 @@ wasm-test *args:
 fuzz target seconds="60":
     cargo +nightly fuzz run --target "$(rustc +nightly --print host-tuple)" {{ target }} -- -max_total_time={{ seconds }}
 
-# Check the proofs (needs `kani-verifier`); e.g. `just kani --harness transpose`.
+# Proofs that `just kani` checks at a time. Some take over 10 GB of memory.
+kani_jobs := "4"
+
+# Check the proofs (needs `kani-verifier`); e.g. `just kani --harness linalg`.
 kani *args:
-    cargo kani --no-default-features --features simd --output-format terse -j 4 {{ args }}
+    cargo kani --no-default-features --features simd --output-format terse -j {{ kani_jobs }} {{ args }}
 
 # Build the benchmarks and run them under CodSpeed (needs `cargo-codspeed`).
 codspeed-build:
