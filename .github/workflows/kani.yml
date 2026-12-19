@@ -27,5 +27,6 @@ jobs:
           cargo kani setup
       - name: Install just
         uses: extractions/setup-just@v4
+      # One at a time, because some proofs take most of the runner's memory.
       - name: Check the proofs
-        run: just kani
+        run: just kani_jobs=1 kani
