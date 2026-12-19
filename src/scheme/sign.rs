@@ -12,10 +12,21 @@ use crate::{
     secret::SecretBytes,
 };
 
+/// Later columns that may fix a zero pivot of the linear system: 64 bits of a
+/// row.
+///
+/// For a uniform system, the window rejects an invertible matrix with a
+/// probability below 2^-62, as [`linalg::solve`] explains. The signature
+/// then comes from the next counter: it is valid, but not the one that a full
+/// search gives for the same salt.
+const fn pivot_window<P: Params>() -> usize {
+    64 / P::Field::BITS
+}
+
 /// Signs a message given in parts.
 ///
-/// `system` maps the unpacked vinegar vector `v` to `v^T * S`, as packed
-/// columns, and `v^T * P1 * v`.
+/// `system` maps the unpacked vinegar vector `v` to `v^T * S`, like
+/// [`mq::vinegar_s`], and `v^T * P1 * v`.
 fn sign<P: Params, R: TryCryptoRng + ?Sized>(
     seed: &[u8],
     o: &[u8],
@@ -40,12 +51,13 @@ fn sign<P: Params, R: TryCryptoRng + ?Sized>(
             .read(&mut packed_v);
         let v = field::unpack::<P::Field>(&packed_v, P::V);
 
-        let (linear, mut rhs) = system(&v);
+        let (mut system, mut rhs) = system(&v);
         field::add(&mut rhs, &target);
+        system[P::M * P::M_BYTES..][..P::M_BYTES].copy_from_slice(&rhs);
 
         // Rejection reveals only that the discarded vinegar vector gave a
-        // singular system.
-        if let Some(x) = linalg::solve::<P::Field>(&linear, &rhs, P::M) {
+        // system that is singular, or that the window cannot solve.
+        if let Some(x) = linalg::solve::<P::Field>(&mut system, P::M, pivot_window::<P>()) {
             return Ok(assemble(&packed_v, o, &x, &salt));
         }
     }

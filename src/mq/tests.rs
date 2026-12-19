@@ -176,7 +176,7 @@ fn check_derivations<P: Params>(seed: &[u8]) {
         assert_eq!(&s_column::<P>(p1, p2, i, o_col)[..], &column);
 
         let all = vinegar_s::<P>(p2, o_col);
-        for (j, want) in all.chunks_exact(mb).enumerate() {
+        for (j, want) in all.chunks_exact(mb).take(P::M).enumerate() {
             assert_eq!(&p2_column_dot::<P>(p2, j, o_col)[..], want);
         }
     }

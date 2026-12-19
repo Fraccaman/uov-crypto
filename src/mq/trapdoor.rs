@@ -3,6 +3,7 @@
 use super::triangle_rows;
 use crate::{
     field::{self, BinaryField},
+    linalg,
     params::{Layout, Params, Sizes},
     secret::SecretBytes,
 };
@@ -35,15 +36,16 @@ pub(crate) fn vinegar_p1_vinegar<P: Params>(p1: &[u8], v: &[u8]) -> SecretBytes 
     out
 }
 
-/// Computes `v^T * S` as `M` packed columns.
+/// Computes `v^T * S` as `M` packed columns, followed by zeros: the room that
+/// [`linalg::solve`] needs.
 pub(crate) fn vinegar_s<P: Params>(s: &[u8], v: &[u8]) -> SecretBytes {
-    let mut out = SecretBytes::zeros(P::M * P::M_BYTES);
-    P::Field::mul_add_many(&mut out, s, v);
+    let mut out = SecretBytes::zeros(linalg::system_len::<P::Field>(P::M, 1));
+    P::Field::mul_add_many(&mut out[..P::M * P::M_BYTES], s, v);
     out
 }
 
-/// Computes `v^T * S` from `v^T * P1` without `S`, which is far cheaper for a
-/// single signature.
+/// Computes [`vinegar_s`] from `v^T * P1` without `S`, which is far cheaper for
+/// a single signature.
 pub(crate) fn vinegar_s_implicit<P: Params>(
     p1: &[u8],
     p2: &[u8],
@@ -58,7 +60,7 @@ pub(crate) fn vinegar_s_implicit<P: Params>(
 
     let mut out = vinegar_s::<P>(p2, v);
     let mut o_col = SecretBytes::zeros(P::V);
-    for (i, out) in out.chunks_exact_mut(mb).enumerate() {
+    for (i, out) in out.chunks_exact_mut(mb).take(P::M).enumerate() {
         for (x, o_row) in o_col.iter_mut().zip(o.chunks_exact(P::M)) {
             *x = o_row[i];
         }

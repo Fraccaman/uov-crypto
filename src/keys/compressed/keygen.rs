@@ -124,18 +124,18 @@ impl<'a, P: Params> OilSpace<'a, P> {
     fn solve_padded_columns(&mut self, xof: &mut impl XofReader) -> Option<()> {
         let v = P::V;
         for j in 1..Self::PADDED_COLUMNS {
-            let mut a = SecretBytes::zeros(v * P::V_BYTES);
-            let mut b = SecretBytes::zeros(P::V_BYTES);
-            self.add_matrix(j, &mut a);
-            self.add_constants(j, &mut b);
+            let mut system = SecretBytes::zeros(linalg::system_len::<P::Field>(v, 1));
+            let (a, b) = system.split_at_mut(v * P::V_BYTES);
+            self.add_matrix(j, a);
+            self.add_constants(j, b);
             for equation in prescribed_in_column(j, P::M, v)..v {
                 let row = random_elements::<P>(xof, v + 1);
                 for (column, &x) in a.chunks_exact_mut(P::V_BYTES).zip(row.iter()) {
                     field::add_at::<P::Field>(column, equation, x);
                 }
-                field::add_at::<P::Field>(&mut b, equation, row[v]);
+                field::add_at::<P::Field>(b, equation, row[v]);
             }
-            self.push_padded(linalg::solve::<P::Field>(&a, &b, v)?);
+            self.push_padded(linalg::solve::<P::Field>(&mut system, v, v)?);
         }
         Some(())
     }
@@ -148,13 +148,13 @@ impl<'a, P: Params> OilSpace<'a, P> {
         if count == 0 {
             return Some(());
         }
-        let mut a = SecretBytes::zeros(v * P::V_BYTES);
-        let mut b = SecretBytes::zeros(count * P::V_BYTES);
-        self.add_matrix(first, &mut a);
-        for (j, b) in (first..).zip(b.chunks_exact_mut(P::V_BYTES)) {
+        let mut system = SecretBytes::zeros(linalg::system_len::<P::Field>(v, count));
+        let (a, b) = system.split_at_mut(v * P::V_BYTES);
+        self.add_matrix(first, a);
+        for (j, b) in (first..P::M).zip(b.chunks_exact_mut(P::V_BYTES)) {
             self.add_constants(j, b);
         }
-        let solutions = linalg::solve_many::<P::Field>(&a, &b, v, count)?;
+        let solutions = linalg::solve::<P::Field>(&mut system, v, v)?;
         self.columns
             .extend(solutions.chunks_exact(v).map(SecretBytes::copy_of));
         Some(())

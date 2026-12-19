@@ -14,49 +14,69 @@ use crate::{
 /// multiple of it, which avoids scalar tails.
 const BLOCK: usize = 16;
 
-/// Solves `A x = b` for a square `A` of order `n`, given as packed columns.
-///
-/// Returns the unpacked solution, or `None` if `A` is singular.
-pub(crate) fn solve<F: BinaryField>(a_cols: &[u8], b: &[u8], n: usize) -> Option<SecretBytes> {
-    solve_many::<F>(a_cols, b, n, 1)
+/// Bytes of the buffer that [`solve`] works in, for `rhs` right-hand sides of
+/// order `n`.
+pub(crate) const fn system_len<F: BinaryField>(n: usize, rhs: usize) -> usize {
+    (n + rhs) * padded_len::<F>(n)
 }
 
-/// Solves `A x = b` for `rhs` right-hand sides, given as packed columns, with
-/// a single elimination.
+/// Solves `A x = b` for a square `A` of order `n` and several right-hand sides
+/// with a single elimination.
 ///
-/// Returns the concatenated unpacked solutions, or `None` if `A` is singular.
-pub(crate) fn solve_many<F: BinaryField>(
-    a_cols: &[u8],
-    b_cols: &[u8],
+/// `system` is [`system_len`] bytes long and starts with the packed columns of
+/// `A`, then of the right-hand sides. It is overwritten.
+///
+/// Returns the concatenated unpacked solutions, or `None` if a pivot is zero
+/// and none of the next `window` columns, at least one, fixes it. With at most
+/// `window` later columns left, `A` is then singular; with more, it may be
+/// invertible.
+///
+/// When the elimination reaches a row of a uniform matrix over GF(q), its
+/// remaining entries are still uniform, so the pivot and a window of later
+/// columns are all zero with probability `q^-(window + 1)`. An invertible
+/// matrix is thus rejected with a probability below
+/// `(n - 1 - window) q^-(window + 1)`. Structured matrices need the full
+/// width, `window >= n - 1`, which rejects none.
+// Inlined for the constant lengths of signing, whose copies need no calls.
+#[inline]
+pub(crate) fn solve<F: BinaryField>(
+    system: &mut [u8],
     n: usize,
-    rhs: usize,
+    window: usize,
 ) -> Option<SecretBytes> {
+    pad_columns(system, field::packed_len::<F>(n), padded_len::<F>(n));
+    solve_padded::<F>(system, n, window)
+}
+
+/// [`solve`] for columns that are already padded.
+fn solve_padded<F: BinaryField>(system: &mut [u8], n: usize, window: usize) -> Option<SecretBytes> {
+    let window = window.clamp(1, n);
     let col_len = padded_len::<F>(n);
-    let mut cols = augment(a_cols, b_cols, n, rhs, col_len);
-    let mut mixed = SecretBytes::zeros(n * n);
-    if !eliminate::<F>(&mut cols, &mut mixed, n, col_len) {
+    let mut mixed = SecretBytes::zeros(n * window);
+    if !eliminate::<F>(system, &mut mixed, n, col_len, window) {
         return None;
     }
-    let (a_cols, b_cols) = cols.split_at_mut(n * col_len);
-    Some(back_substitute::<F>(a_cols, b_cols, &mixed, n, col_len))
+    let (a_cols, b_cols) = system.split_at_mut(n * col_len);
+    Some(back_substitute::<F>(
+        a_cols, b_cols, &mixed, n, col_len, window,
+    ))
 }
 
 /// Bytes in a packed vector of `len` elements, rounded up to whole blocks.
-fn padded_len<F: BinaryField>(len: usize) -> usize {
+const fn padded_len<F: BinaryField>(len: usize) -> usize {
     field::packed_len::<F>(len).next_multiple_of(BLOCK)
 }
 
-/// Builds the augmented matrix `[A | B]` as packed columns of `col_len` bytes.
-fn augment(a_cols: &[u8], b_cols: &[u8], n: usize, rhs: usize, col_len: usize) -> SecretBytes {
-    let mut cols = SecretBytes::zeros((n + rhs) * col_len);
-    let (a_out, b_out) = cols.split_at_mut(n * col_len);
-    for (src, out, count) in [(a_cols, a_out, n), (b_cols, b_out, rhs)] {
-        let len = src.len() / count;
-        for (src, out) in src.chunks_exact(len).zip(out.chunks_exact_mut(col_len)) {
-            out[..len].copy_from_slice(src);
+/// Moves the columns of `len` bytes at the start of `cols` to multiples of
+/// `col_len`. The padding is never read, so it keeps what was there.
+#[inline]
+fn pad_columns(cols: &mut [u8], len: usize, col_len: usize) {
+    if len < col_len {
+        // From the last, so that no column is overwritten before it moves.
+        for i in (1..cols.len() / col_len).rev() {
+            cols.copy_within(i * len..(i + 1) * len, i * col_len);
         }
     }
-    cols
 }
 
 /// Applies to `[A | B]` the row operations that reduce `A` to the identity,
@@ -70,15 +90,22 @@ fn augment(a_cols: &[u8], b_cols: &[u8], n: usize, rhs: usize, col_len: usize) -
 ///
 /// A zero pivot is fixed by adding every later column up to the first with a
 /// nonzero entry in row `i`, which substitutes `x_j = y_j + y_i` for those
-/// columns `j`. Row `i` of `mixed` records them as `0xff` masks, for
-/// [`back_substitute`] to undo.
+/// columns `j`. Only the next `window` columns are candidates, and all are read
+/// whatever the pivot. Row `i` of `mixed` records those added as `0xff` masks,
+/// for [`back_substitute`] to undo.
 ///
-/// Returns whether `A` is invertible; if not, the columns are meaningless.
-fn eliminate<F: BinaryField>(cols: &mut [u8], mixed: &mut [u8], n: usize, col_len: usize) -> bool {
+/// Returns whether every pivot was fixed; if not, the columns are meaningless.
+fn eliminate<F: BinaryField>(
+    cols: &mut [u8],
+    mixed: &mut [u8],
+    n: usize,
+    col_len: usize,
+    window: usize,
+) -> bool {
     let mut singular = 0;
     let mut scaled = SecretBytes::zeros(col_len);
     let mut row = SecretBytes::zeros(cols.len() / col_len);
-    for (i, masks) in mixed.chunks_exact_mut(n).enumerate() {
+    for (i, masks) in mixed.chunks_exact_mut(window).enumerate() {
         // Rows of earlier blocks are not updated.
         let start = i * F::BITS / 8 / BLOCK * BLOCK;
         let (head, later) = cols.split_at_mut((i + 1) * col_len);
@@ -88,9 +115,9 @@ fn eliminate<F: BinaryField>(cols: &mut [u8], mixed: &mut [u8], n: usize, col_le
         for (x, col) in row.iter_mut().zip(later.chunks_exact(col_len)) {
             *x = field::get::<F>(col, i);
         }
-        // Columns of `B` are never mixed in, so `A` is singular if no column
-        // of `A` helps.
-        let masks = &mut masks[i + 1..];
+        // Columns of `B` are never mixed in, so near the end the window holds
+        // only the columns of `A` that are left.
+        let masks = &mut masks[..window.min(n - 1 - i)];
         let mut seen = field::get::<F>(pivot_col, i);
         for (mask, &x) in masks.iter_mut().zip(&*row) {
             *mask = seen;
@@ -127,6 +154,7 @@ fn back_substitute<F: BinaryField>(
     mixed: &[u8],
     n: usize,
     col_len: usize,
+    window: usize,
 ) -> SecretBytes {
     let per_block = BLOCK * 8 / F::BITS;
     let mut solutions = SecretBytes::zeros(n * (b_cols.len() / col_len));
@@ -147,9 +175,9 @@ fn back_substitute<F: BinaryField>(
             }
         }
         // The last substitution made is the first undone.
-        for (i, masks) in mixed.chunks_exact(n).enumerate().rev() {
+        for (i, masks) in mixed.chunks_exact(window).enumerate().rev() {
             let (head, later) = x.split_at_mut(i + 1);
-            for (x, mask) in later.iter_mut().zip(&masks[i + 1..]) {
+            for (x, mask) in later.iter_mut().zip(masks) {
                 *x ^= head[i] & mask;
             }
         }
