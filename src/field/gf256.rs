@@ -75,6 +75,7 @@ impl BinaryField for Gf256 {
 
 impl simd::Field for Gf256 {
     const PMULL: bool = true;
+    const PMUL: bool = false;
 
     #[inline(always)]
     fn bit_products(scalar: u8) -> [u8; 8] {

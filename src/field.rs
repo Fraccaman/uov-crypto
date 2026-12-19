@@ -6,8 +6,9 @@
 //!
 //! With the `simd` feature, [`Gf16`] and [`Gf256`] use NEON, SSE4.2, AVX2 or
 //! WebAssembly SIMD 128 where available. On AArch64, [`Gf256`] sums carry-less
-//! products (PMULL) where it multiplies a vector by several scalars. On x86
-//! with AVX-512 and GFNI, both multiply with GFNI instead of table lookups.
+//! products (PMULL) where it multiplies a vector by several scalars, and
+//! [`Gf16`] builds its tables with carry-less products (PMUL). On x86 with
+//! AVX-512 and GFNI, both multiply with GFNI instead of table lookups.
 
 mod gf16;
 mod gf256;
