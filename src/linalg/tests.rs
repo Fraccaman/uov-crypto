@@ -6,6 +6,23 @@ use proptest::prelude::*;
 
 const N: usize = 6;
 
+/// [`super::solve`] for `rhs` packed right-hand sides after the columns `a`.
+fn solve_many<F: BinaryField>(
+    a: &[u8],
+    b: &[u8],
+    n: usize,
+    rhs: usize,
+    window: usize,
+) -> Option<SecretBytes> {
+    let mut system = [a, b].concat();
+    system.resize(system_len::<F>(n, rhs), 0);
+    super::solve::<F>(&mut system, n, window)
+}
+
+fn solve<F: BinaryField>(a: &[u8], b: &[u8], n: usize, window: usize) -> Option<SecretBytes> {
+    solve_many::<F>(a, b, n, 1, window)
+}
+
 fn apply<F: BinaryField>(a_cols: &[u8], x: &[u8]) -> Vec<u8> {
     let col_len = a_cols.len() / N;
     let mut b = vec![0; col_len];
@@ -17,7 +34,7 @@ fn apply<F: BinaryField>(a_cols: &[u8], x: &[u8]) -> Vec<u8> {
 
 fn check<F: BinaryField>(a_cols: &[u8], x: &[u8]) {
     let b = apply::<F>(a_cols, x);
-    match solve::<F>(a_cols, &b, N) {
+    match solve::<F>(a_cols, &b, N, N) {
         Some(got) => assert_eq!(&got[..], x),
         None => {
             // One column must be in the span of the others.
@@ -95,7 +112,7 @@ fn check_reference<F: BinaryField>(n: usize, entries: &[u8]) {
             field::add_at::<F>(col, r, *x);
         }
     }
-    let got = solve::<F>(&a, &b, n).map(|x| x.to_vec());
+    let got = solve::<F>(&a, &b, n, n).map(|x| x.to_vec());
     assert_eq!(got, reference::<F>(rows));
 }
 
@@ -139,7 +156,7 @@ fn check_permuted<F: BinaryField>(n: usize, seed: u64, rhs: usize) {
         .map(|_| field::unpack::<F>(&random_column::<F>(state, n), n).to_vec())
         .collect();
     let bs: Vec<u8> = xs.iter().flat_map(|x| apply_n::<F>(&a, x, n)).collect();
-    let got = solve_many::<F>(&a, &bs, n, rhs).expect("the matrix is invertible");
+    let got = solve_many::<F>(&a, &bs, n, rhs, n).expect("the matrix is invertible");
     assert_eq!(&got[..], xs.concat());
 }
 
@@ -158,7 +175,41 @@ fn check_dependent<F: BinaryField>(n: usize, seed: u64) {
     cols[k] = dependent;
     let a = cols.concat();
     let b = random_column::<F>(state, n);
-    assert_eq!(solve::<F>(&a, &b, n), None);
+    assert_eq!(solve::<F>(&a, &b, n, n), None);
+}
+
+/// A solution found with any window is correct, and none is missed with the
+/// full width.
+fn check_window<F: BinaryField>(a: &[u8], b: &[u8], n: usize, window: usize) {
+    let full = solve::<F>(a, b, n, n);
+    let got = solve::<F>(a, b, n, window);
+    if let Some(x) = &got {
+        assert_eq!(apply_n::<F>(a, x, n), b);
+    }
+    if got.is_some() || window + 1 >= n {
+        assert_eq!(got, full);
+    }
+}
+
+/// The identity with columns `i` and `i + distance` swapped, so that only
+/// the latter fixes the zero pivot `i`.
+fn check_distance<F: BinaryField>(n: usize, i: usize, distance: usize, seed: u64) {
+    let state = &mut { seed };
+    let mut cols: Vec<Vec<u8>> = (0..n)
+        .map(|j| {
+            let mut col = vec![0; field::packed_len::<F>(n)];
+            field::add_at::<F>(&mut col, j, 1);
+            col
+        })
+        .collect();
+    cols.swap(i, i + distance);
+    let a = cols.concat();
+    let x = field::unpack::<F>(&random_column::<F>(state, n), n);
+    let b = apply_n::<F>(&a, &x, n);
+    if distance > 1 {
+        assert_eq!(solve::<F>(&a, &b, n, distance - 1), None);
+    }
+    assert_eq!(solve::<F>(&a, &b, n, distance), Some(x));
 }
 
 /// [`apply`] for any order.
@@ -216,6 +267,60 @@ proptest! {
         check_dependent::<Gf16>(n, seed);
     }
 
+    /// Permutations and sparse entries make zero pivots common, which windows
+    /// wider than the columns that remain must also fix.
+    #[test]
+    fn windowed_solutions_are_correct(
+        n in 1usize..40,
+        window in 1usize..45,
+        seed: u64,
+        entries in proptest::collection::vec(0u8..2, 40 * 40),
+    ) {
+        fn check<F: BinaryField>(n: usize, window: usize, seed: u64, entries: &[u8]) {
+            let state = &mut { seed };
+            let b = random_column::<F>(state, n);
+            let permuted = permuted_triangular::<F>(n, state).concat();
+            check_window::<F>(&permuted, &b, n, window);
+            let sparse: Vec<u8> = entries
+                .chunks_exact(n)
+                .take(n)
+                .flat_map(|col| field::pack::<F>(col).to_vec())
+                .collect();
+            check_window::<F>(&sparse, &b, n, window);
+        }
+        check::<Gf256>(n, window, seed, &entries);
+        check::<Gf16>(n, window, seed, &entries);
+    }
+
+    #[test]
+    fn window_reaches_its_width(
+        (n, i, distance) in (2usize..70)
+            .prop_flat_map(|n| (Just(n), 0..n - 1))
+            .prop_flat_map(|(n, i)| (Just(n), Just(i), 1..n - i)),
+        seed: u64,
+    ) {
+        check_distance::<Gf256>(n, i, distance, seed);
+        check_distance::<Gf16>(n, i, distance, seed);
+    }
+
+    /// With the window of signing, no uniform matrix is rejected wrongly.
+    #[test]
+    fn signing_window_solves_random_systems(
+        n in proptest::sample::select(vec![45usize, 64, 72, 96]),
+        seed: u64,
+    ) {
+        fn check<F: BinaryField>(n: usize, seed: u64) {
+            let state = &mut { seed };
+            let a: Vec<u8> = (0..n).flat_map(|_| random_column::<F>(state, n)).collect();
+            let b = random_column::<F>(state, n);
+            let window = 64 / F::BITS;
+            assert_eq!(solve::<F>(&a, &b, n, window), solve::<F>(&a, &b, n, n));
+            check_window::<F>(&a, &b, n, window);
+        }
+        check::<Gf256>(n, seed);
+        check::<Gf16>(n, seed);
+    }
+
     /// The SIMD kernel, where there is one, agrees with the portable code.
     #[test]
     fn add_selected_kernels_agree(
@@ -259,9 +364,9 @@ proptest! {
         a in proptest::collection::vec(any::<u8>(), N * N),
         bs in proptest::collection::vec(any::<u8>(), 3 * N),
     ) {
-        let together = solve_many::<Gf256>(&a, &bs, N, 3);
+        let together = solve_many::<Gf256>(&a, &bs, N, 3, N);
         for (i, b) in bs.as_chunks::<N>().0.iter().enumerate() {
-            let alone = solve::<Gf256>(&a, b, N);
+            let alone = solve::<Gf256>(&a, b, N, N);
             match (&together, &alone) {
                 (Some(x), Some(y)) => prop_assert_eq!(&x[i * N..][..N], &y[..]),
                 (None, None) => {}
