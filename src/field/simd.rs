@@ -209,6 +209,27 @@ pub(super) fn mul_add_each<F: Field>(
         || shuffle::mul_add_each(accs, stride, a, scalars, F::bit_products_of_each)
 }
 
+/// Whether [`mul_add_matrix`] beats [`BinaryField::mul_add_each`] for vectors of
+/// `len` bytes over [`Gf256`](super::Gf256).
+///
+/// The bounds are for deriving keys on an Apple M3 Max. With `asm`, all lengths
+/// tried from 32 bytes on gain, and those of 24 and 16 lose 5%. Without, the 45
+/// bytes of `UovIp` gain 3 to 16%, and the 72 of `UovIII` lose 12%. Other CPUs,
+/// which were not measured, use it only with `asm`.
+#[inline(always)]
+pub(super) const fn sums_matrices(len: usize) -> bool {
+    pmull::SUPPORTED
+        && if cfg!(feature = "asm") {
+            len >= 32
+        } else {
+            cfg!(target_vendor = "apple") && len >= 45 && len <= 48
+        }
+}
+
+/// [`mul_add_matrix`](super::mul_add_matrix) for [`Gf256`](super::Gf256), or
+/// `false` if no backend has it.
+pub(super) use self::pmull::mul_add_matrix;
+
 /// [`BinaryField::mul_add_rows`].
 ///
 /// The rows can only be taken once, so the first backend that runs decides
@@ -285,6 +306,11 @@ mod pmull {
 
     #[inline(always)]
     pub(super) fn mul_add_each(_: &mut [u8], _: usize, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::field) fn mul_add_matrix(_: &mut [u8], _: usize, _: &[u8], _: &[u8]) -> bool {
         false
     }
 

@@ -17,7 +17,7 @@ mod simd;
 #[cfg(test)]
 mod tests;
 
-use core::hint::black_box;
+use core::{any::TypeId, hint::black_box};
 
 use crate::secret::SecretBytes;
 
@@ -150,6 +150,41 @@ pub trait BinaryField: 'static {
 #[inline]
 pub(crate) fn add_selected(acc: &mut [u8], rows: &[u8], masks: &[u8]) -> bool {
     simd::add_selected(acc, rows, masks)
+}
+
+/// Whether [`mul_add_matrix`] beats [`BinaryField::mul_add_each`] for vectors of
+/// `len` bytes.
+#[inline]
+pub(crate) fn sums_matrices<F: BinaryField>(len: usize) -> bool {
+    is_gf256::<F>() && simd::sums_matrices(len)
+}
+
+/// Computes `accs[i] += a[0] * scalars[0][i] + a[1] * scalars[1][i] + ...`,
+/// where `accs` and `a` concatenate packed vectors of `len` bytes, and `scalars`
+/// has a row per vector of `a` and a column per vector of `accs`.
+///
+/// Not a method of [`BinaryField`], as other fields have no use for it.
+#[inline(always)]
+pub(crate) fn mul_add_matrix<F: BinaryField>(
+    accs: &mut [u8],
+    len: usize,
+    a: &[u8],
+    scalars: &[u8],
+) {
+    let count = accs.len() / len;
+    assert_eq!(accs.len(), count * len);
+    assert_eq!(a.len() * count, scalars.len() * len);
+    if is_gf256::<F>() && simd::mul_add_matrix(accs, len, a, scalars) {
+        return;
+    }
+    for (a, scalars) in a.chunks_exact(len).zip(scalars.chunks_exact(count)) {
+        F::mul_add_each(accs, len, a, scalars);
+    }
+}
+
+#[inline(always)]
+fn is_gf256<F: BinaryField>() -> bool {
+    TypeId::of::<F>() == TypeId::of::<Gf256>()
 }
 
 /// Checks the arguments of [`BinaryField::mul_add_each`].
