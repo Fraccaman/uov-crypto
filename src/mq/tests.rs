@@ -37,6 +37,28 @@ test_params!(Nibbles, Gf16, 26, 6);
 test_params!(Short, Gf256, 13, 5);
 test_params!(Long, Gf256, 44, 17);
 
+/// GF(256) as a user could implement it, with the default kernels.
+struct Custom;
+
+impl BinaryField for Custom {
+    const BITS: usize = 8;
+
+    fn mul(a: u8, b: u8) -> u8 {
+        Gf256::mul(a, b)
+    }
+
+    fn inv(a: u8) -> u8 {
+        Gf256::inv(a)
+    }
+
+    fn mul_add(acc: &mut [u8], a: &[u8], scalar: u8) {
+        Gf256::mul_add(acc, a, scalar);
+    }
+}
+
+// `UovIp` with the default kernels.
+test_params!(IpCustom, Custom, 119, 45);
+
 /// Arbitrary key material, which need not come from a seed.
 struct Instance {
     p1: Vec<u8>,
@@ -182,6 +204,14 @@ fn check_derivations<P: Params>(seed: &[u8]) {
     }
 }
 
+/// Checks that `P` and `Q`, which differ only in their kernels, derive the same
+/// keys.
+fn check_same_keys<P: Params, Q: Params>(seed: &[u8]) {
+    let Instance { p1, p2, o, .. } = &Instance::new::<P>(seed);
+    let (s, p3) = derive_s_and_p3::<P>(p1, p2.clone(), o);
+    assert_eq!(derive_s_and_p3::<Q>(p1, p2.clone(), o), (s, p3));
+}
+
 proptest! {
     #[test]
     fn public_map_matches_its_definition(seed: [u8; 32]) {
@@ -215,5 +245,12 @@ proptest! {
         check_public::<UovIs>(&seed);
         check_trapdoor::<UovIp>(&seed);
         check_trapdoor::<UovIs>(&seed);
+    }
+
+    /// M-vectors here are long enough for the kernel of matrix products.
+    #[test]
+    fn nist_derivations_agree(seed: [u8; 32]) {
+        check_derivations::<UovIp>(&seed);
+        check_same_keys::<UovIp, IpCustom>(&seed);
     }
 }

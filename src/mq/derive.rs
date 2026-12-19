@@ -85,9 +85,27 @@ pub(crate) fn recover_p2_and_p3<P: Params>(
     (f, p3)
 }
 
+/// Adds to the row `out` of `M` m-vectors the products of the m-vectors in `a`
+/// with as many rows of `O`.
+///
+/// One function for all products, compiled for the constant lengths of `P`.
+#[inline(never)]
+fn add_products<P: Params>(out: &mut [u8], a: &[u8], o_rows: &[u8]) {
+    assert_eq!(out.len(), P::M * P::M_BYTES);
+    field::mul_add_matrix::<P::Field>(out, P::M_BYTES, a, o_rows);
+}
+
 /// Turns `P2` into `P1 * O + P2` or back, for an `o` unpacked by rows.
 fn add_p1_o<P: Params>(p2: &mut [u8], p1: &[u8], o: &[u8]) {
     let mb = P::M_BYTES;
+    if field::sums_matrices::<P::Field>(mb) {
+        for_each_chunk(p2, P::M * mb, parallel::<P>(), |j, out| {
+            let row = &p1[p1_index::<P>(j, j) * mb..][..(P::V - j) * mb];
+            add_products::<P>(out, row, &o[j * P::M..]);
+        });
+        return;
+    }
+
     // P1 by columns, with entry (j, k) at k(k+1)/2 + j.
     let mut p1_cols = vec![0u8; P::P1_LEN];
     for (j, row) in triangle_rows(p1, P::V, mb).enumerate() {
@@ -112,9 +130,25 @@ fn add_p1_o<P: Params>(p2: &mut [u8], p1: &[u8], o: &[u8]) {
     add_transposed::<P>(p2, &product);
 }
 
+/// The position of entry `(j, k)` in `P1`, for `j <= k`.
+const fn p1_index<P: Params>(j: usize, k: usize) -> usize {
+    j * (2 * P::V - j - 1) / 2 + k
+}
+
 /// Turns `P1 * O + P2` into `S = (P1 + P1^T) * O + P2` or back.
 fn add_p1t_o<P: Params>(f: &mut [u8], p1: &[u8], o: &[u8]) {
     let mb = P::M_BYTES;
+    if field::sums_matrices::<P::Field>(mb) {
+        for_each_chunk(f, P::M * mb, parallel::<P>(), |k, out| {
+            let mut col = Vec::with_capacity((k + 1) * mb);
+            for j in 0..=k {
+                col.extend_from_slice(&p1[p1_index::<P>(j, k) * mb..][..mb]);
+            }
+            add_products::<P>(out, &col, &o[..(k + 1) * P::M]);
+        });
+        return;
+    }
+
     let stride = padded(P::V * mb);
     let mut product = SecretBytes::zeros(P::M * stride);
     for_each_chunk(
@@ -149,17 +183,28 @@ fn p3<P: Params>(f: &[u8], o: &[u8]) -> Vec<u8> {
     let mb = P::M_BYTES;
     let row_len = P::M * mb;
     let stride = padded(row_len);
+    // O^T * F or its transpose, which give the same P3.
     let mut square = SecretBytes::zeros(P::M * stride);
-    for_each_chunk(
-        &mut square,
-        COLUMNS * stride,
-        parallel::<P>(),
-        |task, rows| {
-            for (f_row, o_row) in f.chunks_exact(row_len).zip(o.chunks_exact(P::M)) {
-                P::Field::mul_add_each(rows, stride, f_row, task_columns(o_row, task));
+    if field::sums_matrices::<P::Field>(mb) {
+        for_each_chunk(&mut square, stride, parallel::<P>(), |b, out| {
+            let mut col = SecretBytes::zeros(P::V * mb);
+            for (x, f_row) in col.chunks_exact_mut(mb).zip(f.chunks_exact(row_len)) {
+                x.copy_from_slice(&f_row[b * mb..][..mb]);
             }
-        },
-    );
+            add_products::<P>(&mut out[..row_len], &col, o);
+        });
+    } else {
+        for_each_chunk(
+            &mut square,
+            COLUMNS * stride,
+            parallel::<P>(),
+            |task, rows| {
+                for (f_row, o_row) in f.chunks_exact(row_len).zip(o.chunks_exact(P::M)) {
+                    P::Field::mul_add_each(rows, stride, f_row, task_columns(o_row, task));
+                }
+            },
+        );
+    }
 
     let mut p3 = Vec::with_capacity(P::P3_LEN);
     for a in 0..P::M {

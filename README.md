@@ -73,10 +73,10 @@ uov-crypto = { version = "0.1", default-features = false, features = ["simd"] }
 - `std`: with `simd`, also detects SSE4.2, AVX2 and AVX-512 with GFNI at run time on x86. Not needed on AArch64, where NEON is always on.
 - `asm`: on AArch64, adds carry-less products with inline assembly, in an order
   and with registers that let Apple cores fuse each PMULL with the addition
-  after it. Signing and verification over GF(256) get faster; results do not
-  change. Its one `unsafe` block uses only registers, and `#![deny(unsafe_code)]`
-  covers the rest of the crate. Implies `simd`, and does nothing on other
-  architectures.
+  after it. Key generation, signing and verification over GF(256) get faster;
+  results do not change. Its one `unsafe` block uses only registers, and
+  `#![deny(unsafe_code)]` covers the rest of the crate. Implies `simd`, and does
+  nothing on other architectures.
 - `parallel`: expands large signing keys, and derives their verifying keys, on several threads with [`rayon`]. Implies `std`.
 
 Work in `parallel` runs on the current `rayon` thread pool; use `ThreadPool::install` to limit the threads.

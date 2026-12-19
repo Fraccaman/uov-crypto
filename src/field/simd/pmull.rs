@@ -6,6 +6,8 @@
 //! modulo x^8 + x^4 + x^3 + x + 1 once, rather than every product. Unlike table
 //! lookups, a scalar needs no preparation beyond a broadcast.
 //!
+//! [`mul_add_matrix`] shares the loads of vectors between sums as well.
+//!
 //! Where a sum has a single product, as in [`mul_add`] and [`mul_add_each`],
 //! its reduction costs more than the table lookups of [`shuffle`], so those
 //! keep the lookups, and only build their tables with carry-less products.
@@ -37,6 +39,10 @@ pub(super) const SUPPORTED: bool = true;
 /// Vectors of an accumulator that are summed in registers at a time. A sum
 /// takes two of the 32 registers.
 const SUMS: usize = 8;
+
+/// Vectors of an accumulator that [`mul_add_matrix`] sums in registers at a time,
+/// for several accumulators.
+const MATRIX_SUMS: usize = 4;
 
 /// With `asm`, the most vectors whose sums are split in two, over alternating
 /// pairs of scalars. With products and additions fused, a few sums would
@@ -321,13 +327,19 @@ fn sum_columns<const W: usize>(
             *sum = sum.add(load::<W>(neon, a, w), k);
         }
     }
+    add_sums(neon, acc, sums);
+}
 
+/// Adds the reduced `sums` to `acc`, which `W` vectors just cover.
+#[inline(always)]
+fn add_sums<const W: usize>(neon: Neon, acc: &mut [u8], sums: [Wide; W]) {
     // All loads precede all stores, so overlapping bytes get the same sum
     // twice.
-    let mut out = [u8x16::splat(neon, 0); W];
+    let mut out = load_all::<W>(neon, acc);
     for (w, out) in out.iter_mut().enumerate() {
-        *out = load::<W>(neon, acc, w) ^ sums[w].reduce();
+        *out ^= sums[w].reduce();
     }
+    let width = acc.len();
     for (w, out) in out.iter().enumerate() {
         out.store_slice(&mut acc[start::<W>(width, w)..][..BLOCK]);
     }
@@ -366,6 +378,16 @@ fn start<const W: usize>(width: usize, w: usize) -> usize {
 #[inline(always)]
 fn load<const W: usize>(neon: Neon, a: &[u8], w: usize) -> u8x16<Neon> {
     u8x16::from_slice(neon, &a[start::<W>(a.len(), w)..][..BLOCK])
+}
+
+/// The `W` vectors that cover `a`.
+#[inline(always)]
+fn load_all<const W: usize>(neon: Neon, a: &[u8]) -> [u8x16<Neon>; W] {
+    let mut vectors = [u8x16::splat(neon, 0); W];
+    for (w, vector) in vectors.iter_mut().enumerate() {
+        *vector = load::<W>(neon, a, w);
+    }
+    vectors
 }
 
 /// Adds to `acc` the product of `a` with `scalar`, with table lookups.
@@ -420,6 +442,126 @@ pub(super) fn mul_add_each(accs: &mut [u8], stride: usize, a: &[u8], scalars: &[
         shuffle::add_each(neon, &mut accs, a, [nibble_tables(neon, scalar)]);
     }
     true
+}
+
+/// Adds to every vector of `len` bytes in `accs` the products of the vectors in
+/// `a` with its column of `scalars`, which has a row per vector in `a`.
+///
+/// Returns `false`, leaving `accs` unchanged, without NEON or if vectors are
+/// shorter than a block.
+#[inline(always)]
+pub(in crate::field) fn mul_add_matrix(
+    accs: &mut [u8],
+    len: usize,
+    a: &[u8],
+    scalars: &[u8],
+) -> bool {
+    if len < BLOCK {
+        return false;
+    }
+    let Some(neon) = level().as_neon() else {
+        return false;
+    };
+    let mut at = 0;
+    while at < len {
+        let rest = len - at;
+        // Leave at least one vector, or none.
+        let width = if rest <= MATRIX_SUMS * BLOCK {
+            rest
+        } else if rest < (MATRIX_SUMS + 1) * BLOCK {
+            (MATRIX_SUMS - 1) * BLOCK
+        } else {
+            MATRIX_SUMS * BLOCK
+        };
+        // At most 16 registers for sums. With 18, LLVM may spill some, depending
+        // on the number of codegen units.
+        match width.div_ceil(BLOCK) {
+            1 => matrix_columns::<1, 3>(neon, accs, len, at, width, a, scalars),
+            2 => matrix_columns::<2, 3>(neon, accs, len, at, width, a, scalars),
+            3 => matrix_columns::<3, 2>(neon, accs, len, at, width, a, scalars),
+            _ => matrix_columns::<4, 2>(neon, accs, len, at, width, a, scalars),
+        }
+        at += width;
+    }
+    true
+}
+
+/// [`mul_add_matrix`] for the `width` bytes from `at` on, which `W` vectors just
+/// cover, `R` accumulators at a time.
+#[inline(always)]
+fn matrix_columns<const W: usize, const R: usize>(
+    neon: Neon,
+    accs: &mut [u8],
+    len: usize,
+    at: usize,
+    width: usize,
+    a: &[u8],
+    scalars: &[u8],
+) {
+    let count = accs.len() / len;
+    let mut groups = accs.chunks_exact_mut(R * len);
+    let mut first = 0;
+    for accs in &mut groups {
+        matrix_block::<W, R>(neon, accs, len, at, width, a, scalars, count, first);
+        first += R;
+    }
+    for acc in groups.into_remainder().chunks_exact_mut(len) {
+        matrix_block::<W, 1>(neon, acc, len, at, width, a, scalars, count, first);
+        first += 1;
+    }
+}
+
+/// [`matrix_columns`] for `R` vectors in `accs`, whose scalars start at `first`
+/// in each row of `count`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn matrix_block<const W: usize, const R: usize>(
+    neon: Neon,
+    accs: &mut [u8],
+    len: usize,
+    at: usize,
+    width: usize,
+    a: &[u8],
+    scalars: &[u8],
+    count: usize,
+    first: usize,
+) {
+    let mut sums = [[Wide::zero(neon); W]; R];
+    // Two vectors per iteration. With one, LLVM copies every sum back to the
+    // register it started in.
+    let mut pairs = a.chunks_exact(2 * len);
+    let mut scalar_pairs = scalars.chunks_exact(2 * count);
+    for (pair, scalars) in (&mut pairs).zip(&mut scalar_pairs) {
+        let (x, y) = pair.split_at(len);
+        let (kx, ky) = scalars.split_at(count);
+        add_to_each(neon, &mut sums, &x[at..][..width], &kx[first..][..R]);
+        add_to_each(neon, &mut sums, &y[at..][..width], &ky[first..][..R]);
+    }
+    let rest = scalar_pairs.remainder().chunks_exact(count);
+    for (x, scalars) in pairs.remainder().chunks_exact(len).zip(rest) {
+        add_to_each(neon, &mut sums, &x[at..][..width], &scalars[first..][..R]);
+    }
+    for (acc, sums) in accs.chunks_exact_mut(len).zip(sums) {
+        add_sums(neon, &mut acc[at..][..width], sums);
+    }
+}
+
+/// Adds to each of the `sums` the products of `x`, which `W` vectors just cover,
+/// with its scalar.
+#[inline(always)]
+fn add_to_each<const W: usize, const R: usize>(
+    neon: Neon,
+    sums: &mut [[Wide; W]; R],
+    x: &[u8],
+    scalars: &[u8],
+) {
+    let x = load_all::<W>(neon, x);
+    for (r, sums) in sums.iter_mut().enumerate() {
+        let k = broadcast(neon, scalars[r]);
+        for (w, sum) in sums.iter_mut().enumerate() {
+            *sum = sum.add(x[w], k);
+        }
+    }
 }
 
 /// The products of `scalar` with every low nibble, and with every high nibble,
@@ -560,6 +702,35 @@ mod tests {
                 reference(&mut want, a, scalar);
             }
             assert_eq!(got, want, "length {len}");
+        }
+    }
+
+    /// Numbers of rows and columns around those that are summed together.
+    #[test]
+    fn mul_add_matrix_matches_reference() {
+        for len in 0..=150 {
+            for count in 0..=7 {
+                for n in [0, 1, 2, 3, 8, 37] {
+                    let accs = bytes(count * len + 1, len);
+                    let a = bytes(n * len + 1, len + n);
+                    let (accs, a) = (&accs[1..], &a[1..]);
+                    let scalars: Vec<u8> =
+                        (0..n * count).map(|i| (len * 23 + i * 11) as u8).collect();
+                    let mut got = accs.to_vec();
+                    if !mul_add_matrix(&mut got, len, a, &scalars) {
+                        assert!(len < BLOCK);
+                        assert_eq!(got, accs);
+                        continue;
+                    }
+                    let mut want = accs.to_vec();
+                    for (i, acc) in want.chunks_exact_mut(len).enumerate() {
+                        for (j, a) in a.chunks_exact(len).enumerate() {
+                            reference(acc, a, scalars[j * count + i]);
+                        }
+                    }
+                    assert_eq!(got, want, "length {len}, {n} x {count} scalars");
+                }
+            }
         }
     }
 
